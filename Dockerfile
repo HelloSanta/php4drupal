@@ -163,6 +163,9 @@ RUN php -r "readfile('https://github.com/drush-ops/drush-launcher/releases/lates
 # ADD Configuration to the Container
 ADD conf/supervisord.conf /etc/supervisord.conf
 ADD conf/apache2.conf /etc/apache2/apache2.conf
+# 上傳目錄（sites/*/files、私有檔目錄）禁止執行 PHP、不提供程式類副檔名的檔（#5093；說明在設定檔開頭）
+ADD conf/upload-dirs-no-php.conf /etc/apache2/conf-available/upload-dirs-no-php.conf
+RUN a2enconf -q upload-dirs-no-php && apache2ctl -t
 ADD conf/php.ini /usr/local/etc/php/
 
 # Add Scripts
