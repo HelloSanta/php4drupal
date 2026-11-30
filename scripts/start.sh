@@ -2,14 +2,19 @@
 
 FLAG_FILE="/initialized"
 
+# root 一律沒有可用的密碼（#5093；每次啟動都設，已初始化過的容器也一樣）
+usermod -p '*' root
+
 if [ ! -e "$FLAG_FILE" ]; then
   ## 備註 如果有設定SSH key，就會自動啟動服務，並且把key寫入，讓外部可以通過ip跟port連到container裡面
   ## settings SSH
   if [ ! -z "$SSH_KEY" ]; then
-    echo 'root:root' | chpasswd #將root帳號，密碼設定為root
+    # root 不設可用的密碼（#5093）：以前這裡把 root 設成固定密碼，容器裡的網頁程序可以用 su 變成 root。
+    # 密碼欄設成 *（任何密碼都比對不到，但不是鎖定的 !，sshd 的金鑰登入照常可用）。
+    usermod -p '*' root
     #sed [-OPTION] [ADD1][,ADD2] [COMMAND] [/PATTERN][/REPLACEMENT]/[FLAG] [FILE]
     #s/樣板(PATTERN)/取代(REPLACEMENT)/
-    sed -i 's/PermitRootLogin without-password/PermitRootLogin yes/' /etc/ssh/sshd_config # -i :代表插入一行字
+    sed -i 's/^#\?PermitRootLogin .*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config # root 只允許金鑰登入
     # 這個設定就是讓密碼登入無效
     echo 'PasswordAuthentication no' >> /etc/ssh/sshd_config
 
