@@ -189,6 +189,9 @@ COPY --from=composer:2 /usr/bin/composer /usr/local/bin/
 # 複製自訂設定檔與腳本
 ADD conf/supervisord.conf /etc/supervisord.conf
 ADD conf/apache2.conf /etc/apache2/apache2.conf
+# 上傳目錄（sites/*/files、私有檔目錄）禁止執行 PHP、不提供程式類副檔名的檔（#5093；說明在設定檔開頭）
+ADD conf/upload-dirs-no-php.conf /etc/apache2/conf-available/upload-dirs-no-php.conf
+RUN a2enconf -q upload-dirs-no-php && apache2ctl -t
 ADD conf/php.ini /usr/local/etc/php/
 ADD scripts/start.sh /start.sh
 RUN chmod 755 /start.sh
