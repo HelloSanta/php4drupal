@@ -209,7 +209,13 @@ ADD conf/php.ini /usr/local/etc/php/
 
 # Add Scripts
 ADD scripts/start.sh /start.sh
-RUN chmod 755 /start.sh
+# 設定檔與啟動腳本一律 root 擁有、群組與其他人不可寫（#5093）：GitLab Runner 以 umask 0000 checkout，
+# ADD／COPY 進來的 php.ini、apache2.conf、supervisord.conf 原本是 666，網頁程序（www-data）改得到、容器重啟就生效。
+# start.sh 以 root 執行，啟動時用 sed -i 改寫這些檔不受影響（sed -i 保留原權限）。
+# 最後檢查 /etc、/usr/local/etc、/start.sh 沒有其他人可寫、或 www-data 擁有的檔，有就建置失敗。
+RUN chown root:root /start.sh && chmod 755 /start.sh \
+	&& find /etc /usr/local/etc -xdev -type f -perm /022 -exec chmod go-w {} + \
+	&& ! find /etc /usr/local/etc /start.sh -xdev ! -type l \( \( -type f -perm /022 \) -o -user www-data -o -group www-data \) | grep .
 
 EXPOSE 443 80
 
