@@ -1,10 +1,9 @@
-FROM php:8.4-apache-trixie
+FROM php:8.5-apache-trixie
 
-# Fail the build if the official base image is older than the latest security
-# release: 8.4.28 (2026-11-19, TG-4913: CVE-2026-129496 date timezone cache
-# use-after-free, session, phar, SOAP and standard fixes), which also carries
-# the PHP2Shell fix (CVE-2026-109618 / CVE-2026-109619, TG-245).
-RUN php -r 'exit(version_compare(PHP_VERSION, "8.4.28", "<") ? 1 : 0);'
+# Fail the build if the official base image is older than the latest release
+# of PHP 8.5 when this tag was added: 8.5.13 (2026-11-19, TG-5253). Raise this
+# floor together with php8.4-apache whenever a security release comes out.
+RUN php -r 'exit(version_compare(PHP_VERSION, "8.5.13", "<") ? 1 : 0);'
 
 # Upgrade Apache to the newest packaged build available for Debian 13 (trixie),
 # pulling apache2 from trixie-proposed-updates when it carries a higher version
@@ -82,12 +81,15 @@ RUN set -eux; \
 		--with-avif \
 	; \
 	\
+# opcache is not in this list: since PHP 8.5 OPcache is compiled into PHP
+# itself (always available, `php -m` lists "Zend OPcache"), so
+# docker-php-ext-install opcache fails with "cp: cannot stat 'modules/*'".
+# The opcache-recommended.ini settings below still apply (TG-5253).
 # mysqli: Backup and Migrate connects to the database with mysqli. It was
 # added for B&M in 2018 (052903b) and dropped when the Dockerfile was
 # rewritten (c4af8a4).
 	docker-php-ext-install -j "$(nproc)" \
 		gd \
-		opcache \
 		pdo_mysql \
 		mysqli \
 		pdo_pgsql \
