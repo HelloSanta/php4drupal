@@ -81,12 +81,15 @@ RUN set -eux; \
 		--with-avif \
 	; \
 	\
+# opcache is not in this list: since PHP 8.5 OPcache is compiled into PHP
+# itself (always available, `php -m` lists "Zend OPcache"), so
+# docker-php-ext-install opcache fails with "cp: cannot stat 'modules/*'".
+# The opcache-recommended.ini settings below still apply (TG-5253).
 # mysqli: Backup and Migrate connects to the database with mysqli. It was
 # added for B&M in 2018 (052903b) and dropped when the Dockerfile was
 # rewritten (c4af8a4).
 	docker-php-ext-install -j "$(nproc)" \
 		gd \
-		opcache \
 		pdo_mysql \
 		mysqli \
 		pdo_pgsql \
