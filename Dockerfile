@@ -136,33 +136,19 @@ RUN { \
 RUN echo 'output_buffering=4096' > /usr/local/etc/php/conf.d/output_buffering.ini
 
 
-# Install the PECL extensions memcached and APCu.
-# The official php:8.6 image no longer ships pecl / pear (8.4 and 8.5 still
-# do), so download the newest *stable* release of each from pecl.php.net
-# (same version `pecl install` would pick: rest/r/<ext>/stable.txt) and build
-# it with docker-php-ext-install (TG-5253).
-# memcached is configured with the same choices as the pecl prompts on the
-# other tags: libmemcached in /usr, sessions and SASL on, igbinary / msgpack /
-# json serializers off. libssl-dev is required because libmemcached.pc
-# declares Requires: libcrypto.
-# APCu：Drupal core 偵測到 APCu 就會把 bootstrap、config、discovery 快取放在 APCu（ChainedFastBackend），
-# 每個請求少查很多次資料庫。沒有它的話這些快取全部走 MySQL（2026-10-10 量到 gogriffins 9 天查了 179 萬次 cache_config）。
-RUN set -eux; \
-	apt-get update; \
-	apt-get install -y libmemcached-dev libssl-dev zlib1g-dev; \
-	docker-php-source extract; \
-	for ext in memcached apcu; do \
-		v="$(curl -fsSL "https://pecl.php.net/rest/r/${ext}/stable.txt")"; \
-		mkdir -p "/usr/src/php/ext/${ext}"; \
-		curl -fsSL "https://pecl.php.net/get/${ext}-${v}.tgz" \
-			| tar -xz --strip-components=1 -C "/usr/src/php/ext/${ext}"; \
-		echo "${ext} ${v}"; \
-	done; \
-	docker-php-ext-configure memcached --with-libmemcached-dir=/usr --enable-memcached-session --enable-memcached-sasl; \
-	docker-php-ext-install -j "$(nproc)" memcached apcu; \
-	docker-php-source delete; \
-	{ echo 'apc.shm_size=64M'; echo 'apc.enable_cli=0'; } > /usr/local/etc/php/conf.d/apcu.ini; \
-	php -m | grep -qx memcached; php -m | grep -qx apcu
+# PECL extensions memcached and APCu are NOT in this tag yet (TG-5253, 2026-12-09):
+# - the official php:8.6 image no longer ships pecl / pear;
+# - the newest stable releases, memcached 3.4.0 (2025-10-14) and APCu 5.1.28
+#   (2025-12-08), do not compile against PHP 8.6 (removed XtOffsetOf / zval_dtor,
+#   changed php_verror signature);
+# - both upstream master branches already build on 8.6 (php-memcached
+#   3c73b4f0 "fix build on PHP 8.6+", 2026-06-01; APCu master, 5.1.29 release
+#   was reverted 2026-10-28), but there is no stable release yet and this image
+#   does not ship dev versions.
+# Drupal does not require either extension (without APCu the bootstrap /
+# config / discovery caches fall back to the database). Add them back here,
+# built from the pecl.php.net tarball with docker-php-ext-install, as soon as a
+# stable release supports PHP 8.6.
 
 # Install openssh && nano && supervisor && git && unzip
 RUN apt-get update && apt-get install -y openssh-server nano supervisor git unzip
