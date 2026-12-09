@@ -19,7 +19,7 @@ stages:
 
 variables:
   DOCKER_TLS_CERTDIR: "/certs"
-  DOCKER_TAG: "php8.4-apache"
+  DOCKER_TAG: "php8.6-apache"
 
 before_script:
   - docker info
