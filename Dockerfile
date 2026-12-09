@@ -136,22 +136,33 @@ RUN { \
 RUN echo 'output_buffering=4096' > /usr/local/etc/php/conf.d/output_buffering.ini
 
 
-# Install Memcached for php 8.
-# pecl prompts on trixie default `libmemcached directory` to `[no]` when stdin
-# is closed, which makes configure abort. Feed `/usr` for that prompt and
-# accept defaults (empty newlines) for the remaining 8 prompts: zlib, fastlz,
-# igbinary, msgpack, json, protocol, sasl, sessions.
-# libssl-dev is required because libmemcached.pc declares Requires: libcrypto
-# and pkg-config breaks resolving libmemcached without it.
-RUN apt-get update && apt-get install -y libmemcached-dev libssl-dev zlib1g-dev \
-		&& printf '/usr\n\n\n\n\n\n\n\n\n' | pecl install memcached \
-		&& docker-php-ext-enable memcached
-
+# Install the PECL extensions memcached and APCu.
+# The official php:8.6 image no longer ships pecl / pear (8.4 and 8.5 still
+# do), so download the newest *stable* release of each from pecl.php.net
+# (same version `pecl install` would pick: rest/r/<ext>/stable.txt) and build
+# it with docker-php-ext-install (TG-5253).
+# memcached is configured with the same choices as the pecl prompts on the
+# other tags: libmemcached in /usr, sessions and SASL on, igbinary / msgpack /
+# json serializers off. libssl-dev is required because libmemcached.pc
+# declares Requires: libcrypto.
 # APCu：Drupal core 偵測到 APCu 就會把 bootstrap、config、discovery 快取放在 APCu（ChainedFastBackend），
 # 每個請求少查很多次資料庫。沒有它的話這些快取全部走 MySQL（2026-10-10 量到 gogriffins 9 天查了 179 萬次 cache_config）。
-RUN printf '\n' | pecl install apcu \
-		&& docker-php-ext-enable apcu \
-		&& { echo 'apc.shm_size=64M'; echo 'apc.enable_cli=0'; } > /usr/local/etc/php/conf.d/apcu.ini
+RUN set -eux; \
+	apt-get update; \
+	apt-get install -y libmemcached-dev libssl-dev zlib1g-dev; \
+	docker-php-source extract; \
+	for ext in memcached apcu; do \
+		v="$(curl -fsSL "https://pecl.php.net/rest/r/${ext}/stable.txt")"; \
+		mkdir -p "/usr/src/php/ext/${ext}"; \
+		curl -fsSL "https://pecl.php.net/get/${ext}-${v}.tgz" \
+			| tar -xz --strip-components=1 -C "/usr/src/php/ext/${ext}"; \
+		echo "${ext} ${v}"; \
+	done; \
+	docker-php-ext-configure memcached --with-libmemcached-dir=/usr --enable-memcached-session --enable-memcached-sasl; \
+	docker-php-ext-install -j "$(nproc)" memcached apcu; \
+	docker-php-source delete; \
+	{ echo 'apc.shm_size=64M'; echo 'apc.enable_cli=0'; } > /usr/local/etc/php/conf.d/apcu.ini; \
+	php -m | grep -qx memcached; php -m | grep -qx apcu
 
 # Install openssh && nano && supervisor && git && unzip
 RUN apt-get update && apt-get install -y openssh-server nano supervisor git unzip
