@@ -35,15 +35,16 @@ RUN set -eux; \
 	rm -f /etc/apt/sources.list.d/proposed-updates.list; \
 	rm -rf /var/lib/apt/lists/*
 
-# Upgrade OpenSSL to the trixie-security build (3.5.7-1~deb13u2, DSA-6465-1:
-# CVE-2026-18798 / CVE-2026-63072 / CVE-2026-63076). No version pin, so every
-# rebuild keeps tracking the newest security build from the default sources.
+# Upgrade every base package to the trixie-security builds (TG-5128, 2026-12-09:
+# glibc 2.41-12+deb13u6 for CVE-2026-136270, together with OpenSSL and whatever
+# else Debian has fixed since the official php image was last rebuilt). The
+# official php:*-apache-trixie image is only rebuilt every few weeks, so without
+# this layer a rebuild keeps the base image's old libc6 / libssl3t64. No version
+# pin: every rebuild tracks the newest security builds from the default sources.
+# (Replaces the OpenSSL-only --only-upgrade layer of TG-4913 / DSA-6465-1.)
 RUN set -eux; \
 	apt-get update; \
-	apt-get install -y --only-upgrade --no-install-recommends \
-		libssl3t64 \
-		openssl \
-	; \
+	DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends; \
 	rm -rf /var/lib/apt/lists/*
 
 # install the PHP extensions we need
