@@ -1,10 +1,9 @@
-FROM php:8.4-apache-trixie
+FROM php:8.6-apache-trixie
 
-# Fail the build if the official base image is older than the latest security
-# release: 8.4.28 (2026-11-19, TG-4913: CVE-2026-129496 date timezone cache
-# use-after-free, session, phar, SOAP and standard fixes), which also carries
-# the PHP2Shell fix (CVE-2026-109618 / CVE-2026-109619, TG-245).
-RUN php -r 'exit(version_compare(PHP_VERSION, "8.4.28", "<") ? 1 : 0);'
+# Fail the build if the official base image is older than the latest release
+# of PHP 8.6 when this tag was added: 8.6.0 (2026-11-19, TG-5253). Raise this
+# floor together with php8.4-apache whenever a security release comes out.
+RUN php -r 'exit(version_compare(PHP_VERSION, "8.6.0", "<") ? 1 : 0);'
 
 # Upgrade Apache to the newest packaged build available for Debian 13 (trixie),
 # pulling apache2 from trixie-proposed-updates when it carries a higher version
@@ -72,6 +71,7 @@ RUN set -eux; \
 		libsodium-dev \
 		libldap2-dev \
 		libxml2-dev \
+		libonig-dev \
 	; \
 	\
 	docker-php-ext-configure gd \
@@ -82,12 +82,18 @@ RUN set -eux; \
 		--with-avif \
 	; \
 	\
+# opcache is not in this list: since PHP 8.5 OPcache is compiled into PHP
+# itself (always available, `php -m` lists "Zend OPcache"), so
+# docker-php-ext-install opcache fails with "cp: cannot stat 'modules/*'".
+# The opcache-recommended.ini settings below still apply (TG-5253).
+# mbstring: the official php:8.6 image no longer builds it in (8.4 / 8.5
+# do). Drupal 11 / 12 status report warns "Operations on Unicode strings are
+# emulated" without it, so build it here (libonig-dev for the regex part).
 # mysqli: Backup and Migrate connects to the database with mysqli. It was
 # added for B&M in 2018 (052903b) and dropped when the Dockerfile was
 # rewritten (c4af8a4).
 	docker-php-ext-install -j "$(nproc)" \
 		gd \
-		opcache \
 		pdo_mysql \
 		mysqli \
 		pdo_pgsql \
@@ -97,6 +103,7 @@ RUN set -eux; \
 		sodium \
 		ldap \
 		soap \
+		mbstring \
 	; \
 	\
 # reset apt-mark's "manual" list so that "purge --auto-remove" will remove all build dependencies
@@ -129,22 +136,19 @@ RUN { \
 RUN echo 'output_buffering=4096' > /usr/local/etc/php/conf.d/output_buffering.ini
 
 
-# Install Memcached for php 8.
-# pecl prompts on trixie default `libmemcached directory` to `[no]` when stdin
-# is closed, which makes configure abort. Feed `/usr` for that prompt and
-# accept defaults (empty newlines) for the remaining 8 prompts: zlib, fastlz,
-# igbinary, msgpack, json, protocol, sasl, sessions.
-# libssl-dev is required because libmemcached.pc declares Requires: libcrypto
-# and pkg-config breaks resolving libmemcached without it.
-RUN apt-get update && apt-get install -y libmemcached-dev libssl-dev zlib1g-dev \
-		&& printf '/usr\n\n\n\n\n\n\n\n\n' | pecl install memcached \
-		&& docker-php-ext-enable memcached
-
-# APCu：Drupal core 偵測到 APCu 就會把 bootstrap、config、discovery 快取放在 APCu（ChainedFastBackend），
-# 每個請求少查很多次資料庫。沒有它的話這些快取全部走 MySQL（2026-10-10 量到 gogriffins 9 天查了 179 萬次 cache_config）。
-RUN printf '\n' | pecl install apcu \
-		&& docker-php-ext-enable apcu \
-		&& { echo 'apc.shm_size=64M'; echo 'apc.enable_cli=0'; } > /usr/local/etc/php/conf.d/apcu.ini
+# PECL extensions memcached and APCu are NOT in this tag yet (TG-5253, 2026-12-09):
+# - the official php:8.6 image no longer ships pecl / pear;
+# - the newest stable releases, memcached 3.4.0 (2025-10-14) and APCu 5.1.28
+#   (2025-12-08), do not compile against PHP 8.6 (removed XtOffsetOf / zval_dtor,
+#   changed php_verror signature);
+# - both upstream master branches already build on 8.6 (php-memcached
+#   3c73b4f0 "fix build on PHP 8.6+", 2026-06-01; APCu master, 5.1.29 release
+#   was reverted 2026-10-28), but there is no stable release yet and this image
+#   does not ship dev versions.
+# Drupal does not require either extension (without APCu the bootstrap /
+# config / discovery caches fall back to the database). Add them back here,
+# built from the pecl.php.net tarball with docker-php-ext-install, as soon as a
+# stable release supports PHP 8.6.
 
 # Install openssh && nano && supervisor && git && unzip
 RUN apt-get update && apt-get install -y openssh-server nano supervisor git unzip
