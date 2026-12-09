@@ -73,3 +73,35 @@ services:
 ```
 
 備註：如果參數太長，是可以考慮使用env_file來解決參數問題
+
+## php8.5-apache、php8.6-apache 的定位（TG-5253，2026-12-09）
+
+依據 Drupal 官方的 [PHP requirements](https://www.drupal.org/docs/getting-started/system-requirements/php-requirements)，以及 Drupal 11.4.14、12.0.0-rc1 的 `composer.json` 與 `core/includes/bootstrap.inc`／`SystemRequirementsHooks`：
+
+| tag | 給誰用 | 說明 |
+|---|---|---|
+| `php8.5-apache` | Drupal 11 與 Drupal 12 共用 | PHP 8.5 是 Drupal 11.3、11.4、12.0 都支援的版本。兩邊需求取聯集；兩邊衝突時以 Drupal 11 為準（2026-12-09 檢查沒有衝突）。擴充和 `php8.4-apache` 完全相同，另外多了 PHP 8.5 內建的 `lexbor`、`uri`。 |
+| `php8.6-apache` | Drupal 12 | 2026-12-09 為止，還沒有任何 Drupal 版本正式支援 PHP 8.6（[#3608511](https://www.drupal.org/project/drupal/issues/3608511)）。實測 Drupal 12.0.0-rc1 與 Drupal 11.4.14 都能裝、能跑。**還沒有 memcached、APCu**：最新的穩定版（memcached 3.4.0、APCu 5.1.28）在 PHP 8.6 編不過，上游 master 已經修好但還沒發版，這個映像不放 dev 版。等穩定版出來再加回去（Dockerfile 裡有寫）。 |
+
+Drupal 11／12 對 PHP 的需求，以及這兩個 tag 的對照：
+
+| 項目 | Drupal 11.4 | Drupal 12.0 | php8.5-apache | php8.6-apache |
+|---|---|---|---|---|
+| PHP 版本 | ≥ 8.3（建議 8.4；8.5 從 11.3 起支援） | ≥ 8.5（建議 8.5.13） | 8.5.13 | 8.6.0（Drupal 尚未支援） |
+| 必要擴充 | date、dom、filter、gd、hash、json、pcre、PDO、session、SimpleXML、SPL、tokenizer、xml、zlib | 同左 | 全部都有 | 全部都有 |
+| 資料庫驅動 | pdo_mysql／pdo_pgsql／pdo_sqlite 擇一 | 同左 | 三種都有 | 三種都有 |
+| mbstring（狀態報告 Unicode 檢查） | 要有 | 要有 | 有 | 有（官方 php:8.6 映像沒有，另外編） |
+| 密碼雜湊 argon2 | — | 官方文件：從 Drupal 12 起 PHP 要支援 argon2 | 有（`PASSWORD_ARGON2ID`） | 有 |
+| OPcache | 建議 | 建議 | PHP 8.5 起內建，已開 | 內建，已開 |
+| `memory_limit` 最低 | 64M | 64M | 128M（`MEMORY_LIMIT` 可調） | 128M |
+| ext-zip | composer `suggest` | 沒列 | 有 | 有 |
+| APCu（ChainedFastBackend，選用） | 有就用 | 有就用 | 5.1.28 | **沒有**（見上） |
+| 資料庫最低版本 | MySQL 8.0、MariaDB 10.6、PostgreSQL 16、SQLite 3.45 | MySQL 8.0、MariaDB **10.11**、PostgreSQL **18**、SQLite 3.45 | （映像不含 DB） | （映像不含 DB） |
+| Composer | 2.x | 2.x | 2.11.3 | 2.11.3 |
+| Drush（裝在專案裡，不在映像裡） | 13.x | 2026-12-09 為止沒有穩定版：Drush 13 要 Symfony 6／7，Drupal 12 是 Symfony 8；只有 15.x-dev 能裝（指令改名為 `dr`，`si` 改成 `install`） | — | — |
+
+`php8.4-apache` 有、但 Drupal 11／12 核心不需要的擴充（全部保留，沒有拿掉）：apcu、memcached（選用快取）、bcmath、exif、ldap、soap、mysqli（舊程式或 contrib 用）、sqlite3、readline、posix、sodium、ctype、iconv（有 polyfill）、fileinfo、xmlreader、xmlwriter、zip。curl、openssl、phar、mysqlnd 雖然不在 Drupal 的必要清單裡，但 Composer、Guzzle、pdo_mysql 會用到，實際上不能拿掉。
+
+ini 設定和 `php8.4-apache` 相同（關 JIT、關錯誤顯示、OPcache 設定、`apc.shm_size` 等），只是 PHP 8.5 起多了預設 `fatal_error_backtraces=On`。
+
+驗證（2026-12-09，本機）：template07（現有的 Drupal 11.4.14 專案）、全新安裝的 Drupal 11.4.14、全新安裝的 Drupal 12.0.0-rc1，在 8.5、8.6 上檢查首頁、登入、後台、狀態報告、cron。兩個 Drupal 11 站也在 8.4 上跑同一套當對照（Drupal 12 需要 PHP ≥ 8.5）。E_ALL 下 Deprecated 都是 0。狀態報告剩下的警告都和 PHP 無關，在 8.4 上也一樣：template07 的模組有更新、Drupal 11 沒設 `enable_html5_validation`、測試資料庫的 transaction isolation。
