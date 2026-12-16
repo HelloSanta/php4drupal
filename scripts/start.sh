@@ -15,6 +15,9 @@ if [ ! -z "$SSH_KEY" ]; then
   sed -i 's/^#\?PermitRootLogin .*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config # root 只允許金鑰登入
   # 這個設定就是讓密碼登入無效
   echo 'PasswordAuthentication no' >> /etc/ssh/sshd_config
+  # 只有 root 能用 ssh 登入（#5377）：網站帳號（myuser、www-data）就算家目錄被寫了 authorized_keys 也登不進來。
+  # 部署、CI、n8n 都是用 root 金鑰登入，要用網站帳號跑的指令在裡面用 su。這段可能重跑（容器重啟），所以先檢查、不重複加。
+  grep -qx 'AllowUsers root' /etc/ssh/sshd_config || echo 'AllowUsers root' >> /etc/ssh/sshd_config
 
   mkdir /var/run/sshd && chmod 0755 /var/run/sshd
   mkdir -p /root/.ssh/
