@@ -17,11 +17,13 @@
 #   0445 CVE-2026-150728 session files handler leaks path existence in strict mode
 #   0446 CVE-2026-150690 OPcache shared cache type confusion (GHSA-846w-7xwm-8x7c)
 #   0447 CVE-2026-151070 mysqlnd gb18030 escaping bypass (SQL injection)
-#   0448 CVE-2026-151083 mysqlnd over-reads in greeting and column definition packets
 #
 # Not included:
 #   GHSA-q8fm-p8fx-h6r6 (CVE-2026-150387, FPM status page XSS): sapi/fpm is not built (Apache mod_php).
 #   Test-only patches of the same batch, and the php.ini-development/-production default sync.
+#   GHSA-588p-2r25-9crr (CVE-2026-151083, mysqlnd over-reads; needs a malicious or compromised MySQL
+#   server): it builds on GHSA-r6x9-5r99-36j7 and the earlier mysqlnd hardening (Sury 0322, 0414-0416),
+#   none of which this image has; the database is our own container.
 
 # ---- sury 0434-Set-SG-rfc1867_uploaded_files-to-null-after-destroy.patch
 diff --git a/main/rfc1867.c b/main/rfc1867.c
@@ -2128,33 +2130,3 @@ index c728452..0bcfb6d 100644
  }
  
  
-
-# ---- sury 0448-Fix-GHSA-588p-2r25-9crr-Heap-over-reads-in-mysqlnd-p.patch
-diff --git a/ext/mysqlnd/mysqlnd_alloc.c b/ext/mysqlnd/mysqlnd_alloc.c
-index 396add5..4c7deb4 100644
---- a/ext/mysqlnd/mysqlnd_alloc.c
-+++ b/ext/mysqlnd/mysqlnd_alloc.c
-@@ -562,8 +562,10 @@ char * _mysqlnd_pestrndup(const char * const ptr, size_t length, zend_bool persi
- 		size_t l = length;
- 		char * p = (char *) ptr;
- 		char * dest = (char *) FAKE_PTR(ret);
--		while (*p && l--) {
-+		/* Check the length first: ptr[length] can be past the end of the source */
-+		while (l && *p) {
- 			*dest++ = *p++;
-+			l--;
- 		}
- 		*dest = '\0';
- 	}
-diff --git a/ext/mysqlnd/mysqlnd_wireprotocol.c b/ext/mysqlnd/mysqlnd_wireprotocol.c
-index 788cb14..0c31a45 100644
---- a/ext/mysqlnd/mysqlnd_wireprotocol.c
-+++ b/ext/mysqlnd/mysqlnd_wireprotocol.c
-@@ -435,6 +435,7 @@ php_mysqlnd_greet_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
- 
- 	if ((size_t) (p - buf) < packet->header.size) {
- 		/* auth_plugin_data is split into two parts */
-+		BAIL_IF_NOT_ENOUGH_DATA_EX(SCRAMBLE_LENGTH - SCRAMBLE_LENGTH_323);
- 		memcpy(packet->auth_plugin_data + SCRAMBLE_LENGTH_323, p, SCRAMBLE_LENGTH - SCRAMBLE_LENGTH_323);
- 		p+= SCRAMBLE_LENGTH - SCRAMBLE_LENGTH_323;
- 		p++; /* 0x0 at the end of the scramble and thus last byte in the packet in 5.1 and previous */
