@@ -4,7 +4,7 @@ FROM php:8.4-apache-trixie
 # release: 8.4.28 (2026-11-19, TG-4913: CVE-2026-129496 date timezone cache
 # use-after-free, session, phar, SOAP and standard fixes), which also carries
 # the PHP2Shell fix (CVE-2026-109618 / CVE-2026-109619, TG-245).
-RUN php -r 'exit(version_compare(PHP_VERSION, "8.4.28", "<") ? 1 : 0);'
+RUN php -r 'exit(version_compare(PHP_VERSION, "8.4.29", "<") ? 1 : 0);'
 
 # Upgrade Apache to the newest packaged build available for Debian 13 (trixie),
 # pulling apache2 from trixie-proposed-updates when it carries a higher version
