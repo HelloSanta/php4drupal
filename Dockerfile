@@ -8,10 +8,12 @@
 # PHP 8.1 and builds PHP 7.4.33 in its place.
 #
 # PHP source: the official php-7.4.33 tarball plus the patches Ondrej Sury ships in his
-# php7.4 package for trixie (1:7.4.33-37+debsuryorg13.1+php+1, packages.sury.org/php):
+# php7.4 package for trixie (1:7.4.33-43+debsuryorg13.1+1, packages.sury.org/php):
 # every security fix backported since 7.4 went EOL (including PHP2Shell,
 # CVE-2026-109618 / CVE-2026-109619, and the 2026-11-19 batch: CVE-2026-129496
-# timezone cache use-after-free, session, phar, SOAP, stream wrappers) and the fixes
+# timezone cache use-after-free, session, phar, SOAP, stream wrappers; the 2026-12-17 batch
+# backported from 8.2.37: CVE-2026-151113 / CVE-2026-150630 mod_php memory corruption,
+# CVE-2024-8928, gb18030 escaping, mysqlnd, OPcache, session, SOAP, shell escaping) and the fixes
 # needed to build against trixie's libraries (OpenSSL 3, libxml2, ICU, GCC 14).
 # The original debian.tar.xz is in patches/. Patches 0001-0046 are Debian packaging
 # changes (paths, session.save_path default, system time zone database, phpinfo
@@ -32,7 +34,7 @@ RUN set -eux; \
 # Replace PHP 8.1 with PHP 7.4.33 + Sury's patches. Configure options are the ones the
 # official php:7.4-apache image was built with (php-config --configure-options of the
 # previous image), minus --with-pear: pear/pecl stay as installed in the base image.
-COPY ["patches/php7.4_7.4.33-37+debsuryorg13.1+php+1.debian.tar.xz", "/usr/src/sury-debian.tar.xz"]
+COPY ["patches/php7.4_7.4.33-43+debsuryorg13.1+1.debian.tar.xz", "/usr/src/sury-debian.tar.xz"]
 RUN set -eux; \
 	savedAptMark="$(apt-mark showmanual)"; \
 	apt-get update; \
@@ -46,7 +48,7 @@ RUN set -eux; \
 		/usr/local/bin/phar /usr/local/bin/phar.phar /usr/local/etc/php/conf.d/*; \
 	curl -fsSL -o /usr/src/php.tar.xz "https://www.php.net/distributions/php-7.4.33.tar.xz"; \
 	echo "924846abf93bc613815c55dd3f5809377813ac62a9ec4eb3778675b82a27b927 */usr/src/php.tar.xz" | sha256sum -c -; \
-	echo "73e1cdc96d71cd2791fbf9540f4e241cfd3803a6e17259e870ac146086281b04 */usr/src/sury-debian.tar.xz" | sha256sum -c -; \
+	echo "6269945a1c5dead6c15e70dab6279eed2f7c12551f1102168f16ffa09863be76 */usr/src/sury-debian.tar.xz" | sha256sum -c -; \
 	rm -f /usr/src/php.tar.xz.asc; \
 	export CFLAGS="$PHP_CFLAGS" CPPFLAGS="$PHP_CPPFLAGS" LDFLAGS="$PHP_LDFLAGS"; \
 	docker-php-source extract; \
@@ -56,15 +58,16 @@ RUN set -eux; \
 	for p in $(cat /usr/src/debian/patches/series); do \
 		num="${p%%-*}"; \
 		[ "$num" -ge 47 ] || continue; \
-# 0196 only touches ext/enchant (not built) and needs the skipped 0039
-		[ "$num" != 0196 ] || continue; \
+# The enchant alias patch (0196 in -37, 0193 since -43) only touches ext/enchant (not built)
+# and needs the skipped 0039; matched by name because Sury renumbers the series
+		case "$p" in *Keep-enchant_dict_is_in_session*) continue;; esac; \
 		patch -p1 --forward --no-backup-if-mismatch < "/usr/src/debian/patches/$p" || echo "patch $p reported rejects"; \
 		n=$((n+1)); \
 	done; \
 # NEWS is the only file allowed to have rejects (its entries depend on the skipped patches)
 	test -z "$(find . -name '*.rej' ! -name 'NEWS.rej')"; \
 	find . -name '*.rej' -delete; \
-	test "$n" -eq 175; \
+	test "$n" -eq 204; \
 	./buildconf --force; \
 	./configure --build=x86_64-linux-gnu --with-config-file-path=/usr/local/etc/php \
 		--with-config-file-scan-dir=/usr/local/etc/php/conf.d --enable-option-checking=fatal \
