@@ -50,7 +50,8 @@ RUN set -eux; \
 # 2026-12-17 PHP security release (TG-5377): the fixes Sury backported to php5.6 5.6.40-114+debsuryorg13.1+1
 # (CVE-2026-151113 / CVE-2026-150630 mod_php memory corruption, CVE-2024-8928, mysqlnd, OPcache, SOAP,
 # session, shell escaping). See the header of php-5.6-security-20261217.patch.
-COPY patches/php-5.6-CVE-2026-109618-109619.patch patches/php-5.6-security-20261119.patch patches/php-5.6-security-20261217.patch /usr/src/
+# 2026-12-18 (TG-5377): Sury's mysqlnd chain up to GHSA-588p (CVE-2026-151083); see php-5.6-mysqlnd-20261218.patch.
+COPY patches/php-5.6-CVE-2026-109618-109619.patch patches/php-5.6-security-20261119.patch patches/php-5.6-security-20261217.patch patches/php-5.6-mysqlnd-20261218.patch /usr/src/
 RUN set -eux; \
 	savedAptMark="$(apt-mark showmanual)"; \
 	apt-get update; \
@@ -61,6 +62,7 @@ RUN set -eux; \
 	patch -p1 --forward --no-backup-if-mismatch < /usr/src/php-5.6-CVE-2026-109618-109619.patch; \
 	patch -p1 --forward --no-backup-if-mismatch < /usr/src/php-5.6-security-20261119.patch; \
 	patch -p1 --forward --no-backup-if-mismatch < /usr/src/php-5.6-security-20261217.patch; \
+	patch -p1 --forward --no-backup-if-mismatch < /usr/src/php-5.6-mysqlnd-20261218.patch; \
 	opts="$(php-config --configure-options | sed -e 's/ --with-pear//' -e 's/ build_alias=.*//')"; \
 	eval "./configure $opts"; \
 	make -j "$(nproc)"; \
@@ -70,7 +72,7 @@ RUN set -eux; \
 	make clean; \
 	rm -f .docker-extracted; \
 	cd /usr/src; \
-	rm -f php.tar.xz php.tar.xz.asc php-5.6-CVE-2026-109618-109619.patch php-5.6-security-20261119.patch php-5.6-security-20261217.patch; \
+	rm -f php.tar.xz php.tar.xz.asc php-5.6-CVE-2026-109618-109619.patch php-5.6-security-20261119.patch php-5.6-security-20261217.patch php-5.6-mysqlnd-20261218.patch; \
 	tar -cJf php.tar.xz php; \
 	docker-php-source delete; \
 	apt-mark auto '.*' > /dev/null; \
