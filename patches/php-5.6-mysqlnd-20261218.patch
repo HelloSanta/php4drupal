@@ -1,0 +1,1650 @@
+# PHP 5.6 mysqlnd security backports (TG-5377, 2026-12-18), from Ondrej Sury's php5.6 5.6.40-114+debsuryorg13.1+1.
+# Hunks unchanged; tests/NEWS left out. Applied after php-5.6-security-20261217.patch.
+# GHSA-588p-2r25-9crr (CVE-2026-151083, 2026-12-17 release) uses BAIL_IF_NOT_ENOUGH_DATA_EX from GHSA-r6x9-5r99-36j7,
+# which in turn needs Sury's earlier mysqlnd hardening; this image had none of them, so the whole chain is here:
+#   0196 CVE-2022-31626 mysqlnd/pdo password buffer overflow (bug 81719)
+#   0267, 0311, 0414 GHSA-h35g-vwh6-m678 (CVE-2024-8929) mysqlnd heap buffer over-reads (+5.6 binary row bound, VC11 compat)
+#   0268, 0416 mysqlnd possible buffer over-read in auth_protocol
+#   0322, 0415 harden mysqlnd temporal field decoding; 0323 reject mysqlnd OK messages past packet body
+#   0424, 0429 GHSA-r6x9-5r99-36j7 (CVE-2025-1218) various packet over-reads in mysqlnd
+#   0448 GHSA-588p-2r25-9crr (CVE-2026-151083) heap over-reads in mysqlnd packet parsers
+
+# ---- sury 0196-Fix-bug-81719-mysqlnd-pdo-password-buffer-overflow.patch
+diff --git a/ext/mysqlnd/mysqlnd_wireprotocol.c b/ext/mysqlnd/mysqlnd_wireprotocol.c
+index 844330f..6e5c539 100644
+--- a/ext/mysqlnd/mysqlnd_wireprotocol.c
++++ b/ext/mysqlnd/mysqlnd_wireprotocol.c
+@@ -763,7 +763,8 @@ static size_t
+ php_mysqlnd_change_auth_response_write(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ {
+ 	MYSQLND_PACKET_CHANGE_AUTH_RESPONSE *packet= (MYSQLND_PACKET_CHANGE_AUTH_RESPONSE *) _packet;
+-	zend_uchar * buffer = conn->net->cmd_buffer.length >= packet->auth_data_len? conn->net->cmd_buffer.buffer : mnd_emalloc(packet->auth_data_len);
++	size_t total_packet_size = packet->auth_data_len + MYSQLND_HEADER_SIZE;
++	zend_uchar * buffer = conn->net->cmd_buffer.length >= total_packet_size? conn->net->cmd_buffer.buffer : mnd_emalloc(total_packet_size);
+ 	zend_uchar *p = buffer + MYSQLND_HEADER_SIZE; /* start after the header */
+ 
+ 	DBG_ENTER("php_mysqlnd_change_auth_response_write");
+
+# ---- sury 0267-Fix-GHSA-h35g-vwh6-m678-Mysqlnd-various-heap-buffer-.patch
+diff --git a/ext/mysqlnd/mysqlnd_ps_codec.c b/ext/mysqlnd/mysqlnd_ps_codec.c
+index def140a..307096d 100644
+--- a/ext/mysqlnd/mysqlnd_ps_codec.c
++++ b/ext/mysqlnd/mysqlnd_ps_codec.c
+@@ -53,6 +53,37 @@ struct st_mysqlnd_perm_bind mysqlnd_ps_fetch_functions[MYSQL_TYPE_LAST + 1];
+ #define MYSQLND_PS_SKIP_RESULT_W_LEN	-1
+ #define MYSQLND_PS_SKIP_RESULT_STR		-2
+ 
++static inline void ps_fetch_over_read_error(zend_uchar ** row TSRMLS_DC)
++{
++	php_error_docref(NULL TSRMLS_CC, E_WARNING, "Malformed server packet. Field length pointing after the end of packet");
++	*row = NULL;
++}
++
++static inline zend_bool ps_fetch_is_packet_over_read_with_variable_length(const unsigned int pack_len,
++		zend_uchar ** row, const zend_uchar *p, unsigned int length TSRMLS_DC)
++{
++	if (pack_len == 0) {
++		return 0;
++	}
++	size_t length_len = *row - p;
++	if (length_len > pack_len || length > pack_len - length_len) {
++		ps_fetch_over_read_error(row TSRMLS_CC);
++		return 1;
++	}
++	return 0;
++}
++
++static inline zend_bool ps_fetch_is_packet_over_read_with_static_length(const unsigned int pack_len,
++		zend_uchar ** row, unsigned int length TSRMLS_DC)
++{
++	if (pack_len > 0 && length > pack_len) {
++		ps_fetch_over_read_error(row TSRMLS_CC);
++		return 1;
++	}
++	return 0;
++}
++
++
+ /* {{{ ps_fetch_from_1_to_8_bytes */
+ void
+ ps_fetch_from_1_to_8_bytes(zval * zv, const MYSQLND_FIELD * const field, unsigned int pack_len,
+@@ -61,6 +92,11 @@ ps_fetch_from_1_to_8_bytes(zval * zv, const MYSQLND_FIELD * const field, unsigne
+ 	char tmp[22];
+ 	size_t tmp_len = 0;
+ 	zend_bool is_bit = field->type == MYSQL_TYPE_BIT;
++
++	if (UNEXPECTED(ps_fetch_is_packet_over_read_with_static_length(pack_len, row, byte_count TSRMLS_CC))) {
++		return;
++	}
++
+ 	DBG_ENTER("ps_fetch_from_1_to_8_bytes");
+ 	DBG_INF_FMT("zv=%p byte_count=%u", zv, byte_count);
+ 	if (field->flags & UNSIGNED_FLAG) {
+@@ -178,6 +214,11 @@ ps_fetch_float(zval * zv, const MYSQLND_FIELD * const field, unsigned int pack_l
+ 	float fval;
+ 	double dval;
+ 	DBG_ENTER("ps_fetch_float");
++
++	if (UNEXPECTED(ps_fetch_is_packet_over_read_with_static_length(pack_len, row, 4 TSRMLS_CC))) {
++		return;
++	}
++
+ 	float4get(fval, *row);
+ 	(*row)+= 4;
+ 	DBG_INF_FMT("value=%f", fval);
+@@ -200,6 +241,11 @@ ps_fetch_double(zval * zv, const MYSQLND_FIELD * const field, unsigned int pack_
+ {
+ 	double value;
+ 	DBG_ENTER("ps_fetch_double");
++
++	if (UNEXPECTED(ps_fetch_is_packet_over_read_with_static_length(pack_len, row, 8 TSRMLS_CC))) {
++		return;
++	}
++
+ 	float8get(value, *row);
+ 	ZVAL_DOUBLE(zv, value);
+ 	(*row)+= 8;
+@@ -216,9 +262,14 @@ ps_fetch_time(zval * zv, const MYSQLND_FIELD * const field, unsigned int pack_le
+ 	struct st_mysqlnd_time t;
+ 	unsigned long length; /* First byte encodes the length*/
+ 	char * value;
++	const zend_uchar *p = *row;
+ 	DBG_ENTER("ps_fetch_time");
+ 
+ 	if ((length = php_mysqlnd_net_field_length(row))) {
++		if (UNEXPECTED(ps_fetch_is_packet_over_read_with_variable_length(pack_len, row, p, length TSRMLS_CC))) {
++			return;
++		}
++
+ 		zend_uchar * to= *row;
+ 
+ 		t.time_type = MYSQLND_TIMESTAMP_TIME;
+@@ -259,9 +310,14 @@ ps_fetch_date(zval * zv, const MYSQLND_FIELD * const field, unsigned int pack_le
+ 	struct st_mysqlnd_time t = {0};
+ 	unsigned long length; /* First byte encodes the length*/
+ 	char * value;
++	const zend_uchar *p = *row;
+ 	DBG_ENTER("ps_fetch_date");
+ 
+ 	if ((length = php_mysqlnd_net_field_length(row))) {
++		if (UNEXPECTED(ps_fetch_is_packet_over_read_with_variable_length(pack_len, row, p, length TSRMLS_CC))) {
++			return;
++		}
++
+ 		zend_uchar *to= *row;
+ 
+ 		t.time_type= MYSQLND_TIMESTAMP_DATE;
+@@ -296,9 +352,14 @@ ps_fetch_datetime(zval * zv, const MYSQLND_FIELD * const field, unsigned int pac
+ 	struct st_mysqlnd_time t;
+ 	unsigned long length; /* First byte encodes the length*/
+ 	char * value;
++	const zend_uchar *p = *row;
+ 	DBG_ENTER("ps_fetch_datetime");
+ 
+ 	if ((length = php_mysqlnd_net_field_length(row))) {
++		if (UNEXPECTED(ps_fetch_is_packet_over_read_with_variable_length(pack_len, row, p, length TSRMLS_CC))) {
++			return;
++		}
++
+ 		zend_uchar * to = *row;
+ 
+ 		t.time_type = MYSQLND_TIMESTAMP_DATETIME;
+@@ -341,7 +402,11 @@ ps_fetch_string(zval * zv, const MYSQLND_FIELD * const field, unsigned int pack_
+ 	  For now just copy, before we make it possible
+ 	  to write \0 to the row buffer
+ 	*/
++	const zend_uchar *p = *row;
+ 	const unsigned long length = php_mysqlnd_net_field_length(row);
++	if (UNEXPECTED(ps_fetch_is_packet_over_read_with_variable_length(pack_len, row, p, length TSRMLS_CC))) {
++		return;
++	}
+ 	DBG_ENTER("ps_fetch_string");
+ 	DBG_INF_FMT("len = %lu", length);
+ 	DBG_INF("copying from the row buffer");
+@@ -357,7 +422,11 @@ ps_fetch_string(zval * zv, const MYSQLND_FIELD * const field, unsigned int pack_
+ static void
+ ps_fetch_bit(zval * zv, const MYSQLND_FIELD * const field, unsigned int pack_len, zend_uchar ** row TSRMLS_DC)
+ {
++	const zend_uchar *p = *row;
+ 	unsigned long length = php_mysqlnd_net_field_length(row);
++	if (UNEXPECTED(ps_fetch_is_packet_over_read_with_variable_length(pack_len, row, p, length TSRMLS_CC))) {
++		return;
++	}
+ 	ps_fetch_from_1_to_8_bytes(zv, field, pack_len, row, length TSRMLS_CC);
+ }
+ /* }}} */
+diff --git a/ext/mysqlnd/mysqlnd_result.c b/ext/mysqlnd/mysqlnd_result.c
+index 2076a00..bec20dc 100644
+--- a/ext/mysqlnd/mysqlnd_result.c
++++ b/ext/mysqlnd/mysqlnd_result.c
+@@ -604,7 +604,7 @@ mysqlnd_query_read_result_set_header(MYSQLND_CONN_DATA * conn, MYSQLND_STMT * s
+ 				if (FAIL == (ret = result->m.read_result_metadata(result, conn TSRMLS_CC))) {
+ 					/* For PS, we leave them in Prepared state */
+ 					if (!stmt && conn->current_result) {
+-						mnd_efree(conn->current_result);
++						conn->current_result->m.free_result(conn->current_result, TRUE TSRMLS_CC);
+ 						conn->current_result = NULL;
+ 					}
+ 					DBG_ERR("Error occurred while reading metadata");
+diff --git a/ext/mysqlnd/mysqlnd_wireprotocol.c b/ext/mysqlnd/mysqlnd_wireprotocol.c
+index 6e5c539..2223bf8 100644
+--- a/ext/mysqlnd/mysqlnd_wireprotocol.c
++++ b/ext/mysqlnd/mysqlnd_wireprotocol.c
+@@ -708,7 +708,14 @@ php_mysqlnd_auth_response_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_D
+ 
+ 		/* There is a message */
+ 		if (packet->header.size > (size_t) (p - buf) && (i = php_mysqlnd_net_field_length(&p))) {
+-			packet->message_len = MIN(i, buf_len - (p - begin));
++			/* p can get past packet size when getting field length so it needs to be checked first
++			 * and after that it can be checked that the i is not greater than the packet size */
++			if ((p - buf) > packet->header.size || packet->header.size - (p - buf) < i) {
++				DBG_ERR_FMT("OK packet message length is past the packet size");
++				php_error_docref(NULL TSRMLS_CC, E_WARNING, "OK packet message length is past the packet size");
++				DBG_RETURN(FAIL);
++			}
++			packet->message_len = i;
+ 			packet->message = mnd_pestrndup((char *)p, packet->message_len, FALSE);
+ 		} else {
+ 			packet->message = NULL;
+@@ -1117,6 +1124,17 @@ php_mysqlnd_rset_header_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 			BAIL_IF_NO_MORE_DATA;
+ 			/* Check for additional textual data */
+ 			if (packet->header.size  > (size_t) (p - buf) && (len = php_mysqlnd_net_field_length(&p))) {
++				/* p can get past packet size when getting field length so it needs to be checked first
++				 * and after that it can be checked that the len is not greater than the packet size */
++				if ((p - buf) > packet->header.size || packet->header.size - (p - buf) < len) {
++					size_t local_file_name_over_read = ((p - buf) - packet->header.size) + len;
++					DBG_ERR_FMT("RSET_HEADER packet additional data length is past %zu bytes the packet size",
++						local_file_name_over_read);
++					php_error_docref(NULL TSRMLS_CC, E_WARNING,
++						"RSET_HEADER packet additional data length is past %zu bytes the packet size",
++						local_file_name_over_read);
++					DBG_RETURN(FAIL);
++				}
+ 				packet->info_or_local_file = mnd_emalloc(len + 1);
+ 				if (packet->info_or_local_file) {
+ 					memcpy(packet->info_or_local_file, p, len);
+@@ -1286,22 +1304,30 @@ php_mysqlnd_rset_field_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 		meta->flags |= NUM_FLAG;
+ 	}
+ 
+-
+ 	/*
+ 	  def could be empty, thus don't allocate on the root.
+ 	  NULL_LENGTH (0xFB) comes from COM_FIELD_LIST when the default value is NULL.
+ 	  Otherwise the string is length encoded.
++	  COM_FIELD_LIST is still used by mysql_list_fields() here, so def is kept,
++	  but its length must not point past the end of the packet.
+ 	*/
+ 	if (packet->header.size > (size_t) (p - buf) &&
+ 		(len = php_mysqlnd_net_field_length(&p)) &&
+ 		len != MYSQLND_NULL_LENGTH)
+ 	{
+ 		BAIL_IF_NO_MORE_DATA;
++		if ((size_t) (p - buf) > packet->header.size || packet->header.size - (p - buf) < len) {
++			DBG_ERR_FMT("Protocol error. Field default value length is past the packet size");
++			php_error_docref(NULL TSRMLS_CC, E_WARNING,
++				"Protocol error. Field default value length is past the packet size (mysqlnd_wireprotocol.c:%u)",
++				__LINE__);
++			DBG_RETURN(FAIL);
++		}
+ 		DBG_INF_FMT("Def found, length %lu, persistent=%u", len, packet->persistent_alloc);
+ 		meta->def = mnd_pemalloc(len + 1, packet->persistent_alloc);
+ 		if (!meta->def) {
+ 			SET_OOM_ERROR(*conn->error_info);
+-			DBG_RETURN(FAIL);		
++			DBG_RETURN(FAIL);
+ 		}
+ 		memcpy(meta->def, p, len);
+ 		meta->def[len] = '\0';
+@@ -1483,7 +1509,9 @@ php_mysqlnd_rowp_read_binary_protocol(MYSQLND_MEMORY_POOL_CHUNK * row_buffer, zv
+ 									  zend_bool as_int_or_float, MYSQLND_STATS * stats TSRMLS_DC)
+ {
+ 	unsigned int i;
+-	zend_uchar * p = row_buffer->ptr;
++	size_t rbs = row_buffer->size;
++	zend_uchar * rbp = row_buffer->ptr;
++	zend_uchar * p = rbp;
+ 	zend_uchar * null_ptr, bit;
+ 	zval **current_field, **end_field, **start_field;
+ 
+@@ -1523,7 +1551,21 @@ php_mysqlnd_rowp_read_binary_protocol(MYSQLND_MEMORY_POOL_CHUNK * row_buffer, zv
+ 			statistic = STAT_BINARY_TYPE_FETCHED_NULL;
+ 		} else {
+ 			enum_mysqlnd_field_types type = fields_metadata[i].type;
+-			mysqlnd_ps_fetch_functions[type].func(*current_field, &fields_metadata[i], 0, &p TSRMLS_CC);
++			size_t row_position = p - rbp;
++			if (rbs <= row_position) {
++				for (; current_field < end_field; current_field++) {
++					ZVAL_NULL(*current_field);
++				}
++				php_error_docref(NULL TSRMLS_CC, E_WARNING, "Malformed server packet. No packet space left for the field");
++				DBG_RETURN(FAIL);
++			}
++			mysqlnd_ps_fetch_functions[type].func(*current_field, &fields_metadata[i], rbs - row_position, &p TSRMLS_CC);
++			if (p == NULL) {
++				for (; current_field < end_field; current_field++) {
++					ZVAL_NULL(*current_field);
++				}
++				DBG_RETURN(FAIL);
++			}
+ 
+ 			if (MYSQLND_G(collect_statistics)) {
+ 				switch (fields_metadata[i].type) {
+@@ -1610,9 +1652,11 @@ php_mysqlnd_rowp_read_text_protocol_aux(MYSQLND_MEMORY_POOL_CHUNK * row_buffer,
+ 		/* php_mysqlnd_net_field_length() call should be after *this_field_len_pos = p; */
+ 		const unsigned long len = php_mysqlnd_net_field_length(&p);
+ 
+-		if (len != MYSQLND_NULL_LENGTH && ((p + len) > packet_end)) {
+-			php_error_docref(NULL TSRMLS_CC, E_WARNING, "Malformed server packet. Field length pointing "MYSQLND_SZ_T_SPEC
+-											  " bytes after end of packet", (p + len) - packet_end - 1);
++		if (len != MYSQLND_NULL_LENGTH && (p > packet_end || len > (size_t) (packet_end - p))) {
++			php_error_docref(NULL TSRMLS_CC, E_WARNING, "Malformed server packet. Field length pointing after end of packet");
++			for (; current_field < end_field; current_field++) {
++				ZVAL_NULL(*current_field);
++			}
+ 			DBG_RETURN(FAIL);
+ 		}
+ 		if (copy_data == FALSE && current_field > start_field && last_field_was_string) {
+
+# ---- sury 0268-Fix-MySQLnd-possible-buffer-over-read-in-auth_protoc.patch
+diff --git a/ext/mysqlnd/mysqlnd_wireprotocol.c b/ext/mysqlnd/mysqlnd_wireprotocol.c
+index 2223bf8..9f26c2b 100644
+--- a/ext/mysqlnd/mysqlnd_wireprotocol.c
++++ b/ext/mysqlnd/mysqlnd_wireprotocol.c
+@@ -433,8 +433,31 @@ php_mysqlnd_greet_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 	if (packet->server_capabilities & CLIENT_PLUGIN_AUTH) {
+ 		BAIL_IF_NO_MORE_DATA;
+ 		/* The server is 5.5.x and supports authentication plugins */
+-		packet->auth_protocol = estrdup((char *)p);
+-		p+= strlen(packet->auth_protocol) + 1; /* eat the '\0' */
++		size_t remaining_size = packet->header.size - (size_t)(p - buf);
++		if (remaining_size == 0) {
++			/* Might be better to fail but this will fail anyway */
++			packet->auth_protocol = estrdup("");
++		} else {
++			/* Check if NUL present */
++			char *null_terminator = memchr(p, '\0', remaining_size);
++			size_t auth_protocol_len;
++			if (null_terminator) {
++				/* If present, do basically estrdup */
++				auth_protocol_len = null_terminator - (char *)p;
++			} else {
++				/* If not present, copy the rest of the buffer */
++				auth_protocol_len = remaining_size;
++			}
++			char *auth_protocol = emalloc(auth_protocol_len + 1);
++			memcpy(auth_protocol, p, auth_protocol_len);
++			auth_protocol[auth_protocol_len] = '\0';
++			packet->auth_protocol = auth_protocol;
++
++			p += auth_protocol_len;
++			if (null_terminator) {
++				p++;
++			}
++		}
+ 	}
+ 
+ 	DBG_INF_FMT("proto=%u server=%s thread_id=%u",
+
+# ---- sury 0311-fix-GHSA-h35g-vwh6-m678-binary-row-bound-for-5.6-chu.patch
+diff --git a/ext/mysqlnd/mysqlnd_wireprotocol.c b/ext/mysqlnd/mysqlnd_wireprotocol.c
+index 9f26c2b..c16e3ba 100644
+--- a/ext/mysqlnd/mysqlnd_wireprotocol.c
++++ b/ext/mysqlnd/mysqlnd_wireprotocol.c
+@@ -1532,7 +1532,7 @@ php_mysqlnd_rowp_read_binary_protocol(MYSQLND_MEMORY_POOL_CHUNK * row_buffer, zv
+ 									  zend_bool as_int_or_float, MYSQLND_STATS * stats TSRMLS_DC)
+ {
+ 	unsigned int i;
+-	size_t rbs = row_buffer->size;
++	size_t rbs = row_buffer->app;
+ 	zend_uchar * rbp = row_buffer->ptr;
+ 	zend_uchar * p = rbp;
+ 	zend_uchar * null_ptr, bit;
+
+# ---- sury 0322-Harden-mysqlnd-temporal-field-decoding.patch
+diff --git a/ext/mysqlnd/mysqlnd_ps_codec.c b/ext/mysqlnd/mysqlnd_ps_codec.c
+index 307096d..24b391c 100644
+--- a/ext/mysqlnd/mysqlnd_ps_codec.c
++++ b/ext/mysqlnd/mysqlnd_ps_codec.c
+@@ -83,6 +83,17 @@ static inline zend_bool ps_fetch_is_packet_over_read_with_static_length(const un
+ 	return 0;
+ }
+ 
++static inline zend_bool ps_fetch_is_length_too_short(zend_uchar ** row, unsigned long length,
++		unsigned int min_length TSRMLS_DC)
++{
++	if (UNEXPECTED(length < min_length)) {
++		php_error_docref(NULL TSRMLS_CC, E_WARNING, "Malformed server packet. Field length is too short for the field type");
++		*row = NULL;
++		return 1;
++	}
++	return 0;
++}
++
+ 
+ /* {{{ ps_fetch_from_1_to_8_bytes */
+ void
+@@ -269,6 +280,9 @@ ps_fetch_time(zval * zv, const MYSQLND_FIELD * const field, unsigned int pack_le
+ 		if (UNEXPECTED(ps_fetch_is_packet_over_read_with_variable_length(pack_len, row, p, length TSRMLS_CC))) {
+ 			return;
+ 		}
++		if (UNEXPECTED(ps_fetch_is_length_too_short(row, length, 8 TSRMLS_CC))) {
++			return;
++		}
+ 
+ 		zend_uchar * to= *row;
+ 
+@@ -279,7 +293,7 @@ ps_fetch_time(zval * zv, const MYSQLND_FIELD * const field, unsigned int pack_le
+ 		t.hour			= (unsigned int) to[5];
+ 		t.minute		= (unsigned int) to[6];
+ 		t.second		= (unsigned int) to[7];
+-		t.second_part	= (length > 8) ? (unsigned long) sint4korr(to+8) : 0;
++		t.second_part	= (length >= 12) ? (unsigned long) sint4korr(to+8) : 0;
+ 		t.year			= t.month= 0;
+ 		if (t.day) {
+ 			/* Convert days to hours at once */
+@@ -317,6 +331,9 @@ ps_fetch_date(zval * zv, const MYSQLND_FIELD * const field, unsigned int pack_le
+ 		if (UNEXPECTED(ps_fetch_is_packet_over_read_with_variable_length(pack_len, row, p, length TSRMLS_CC))) {
+ 			return;
+ 		}
++		if (UNEXPECTED(ps_fetch_is_length_too_short(row, length, 4 TSRMLS_CC))) {
++			return;
++		}
+ 
+ 		zend_uchar *to= *row;
+ 
+@@ -359,6 +376,9 @@ ps_fetch_datetime(zval * zv, const MYSQLND_FIELD * const field, unsigned int pac
+ 		if (UNEXPECTED(ps_fetch_is_packet_over_read_with_variable_length(pack_len, row, p, length TSRMLS_CC))) {
+ 			return;
+ 		}
++		if (UNEXPECTED(ps_fetch_is_length_too_short(row, length, 4 TSRMLS_CC))) {
++			return;
++		}
+ 
+ 		zend_uchar * to = *row;
+ 
+@@ -369,14 +389,14 @@ ps_fetch_datetime(zval * zv, const MYSQLND_FIELD * const field, unsigned int pac
+ 		t.month = (unsigned int) to[2];
+ 		t.day	 = (unsigned int) to[3];
+ 
+-		if (length > 4) {
++		if (length >= 7) {
+ 			t.hour	 = (unsigned int) to[4];
+ 			t.minute = (unsigned int) to[5];
+ 			t.second = (unsigned int) to[6];
+ 		} else {
+ 			t.hour = t.minute = t.second= 0;
+ 		}
+-		t.second_part = (length > 7) ? (unsigned long) sint4korr(to+7) : 0;
++		t.second_part = (length >= 11) ? (unsigned long) sint4korr(to+7) : 0;
+ 
+ 		(*row)+= length;
+ 	} else {
+diff --git a/ext/mysqlnd/mysqlnd_wireprotocol.c b/ext/mysqlnd/mysqlnd_wireprotocol.c
+index c16e3ba..161db86 100644
+--- a/ext/mysqlnd/mysqlnd_wireprotocol.c
++++ b/ext/mysqlnd/mysqlnd_wireprotocol.c
+@@ -1546,10 +1546,16 @@ php_mysqlnd_rowp_read_binary_protocol(MYSQLND_MEMORY_POOL_CHUNK * row_buffer, zv
+ 
+ 	end_field = (start_field = fields) + field_count;
+ 
++	/* The status byte and the complete null bitmap must fit the row. */
++	size_t null_bytes = field_count / 8 + 1 + (field_count % 8 > 6);
++	if (rbs == 0 || null_bytes > rbs - 1) {
++		php_error_docref(NULL TSRMLS_CC, E_WARNING, "Malformed server packet. Incomplete null bitmap");
++		DBG_RETURN(FAIL);
++	}
+ 	/* skip the first byte, not EODATA_MARKER -> 0x0, status */
+ 	p++;
+ 	null_ptr= p;
+-	p += (field_count + 9)/8;	/* skip null bits */
++	p += null_bytes;	/* skip null bits */
+ 	bit	= 4;					/* first 2 bits are reserved */
+ 
+ 	for (i = 0, current_field = start_field; current_field < end_field; current_field++, i++) {
+
+# ---- sury 0323-Reject-mysqlnd-OK-messages-past-packet-body.patch
+diff --git a/ext/mysqlnd/mysqlnd_wireprotocol.c b/ext/mysqlnd/mysqlnd_wireprotocol.c
+index 161db86..16202cf 100644
+--- a/ext/mysqlnd/mysqlnd_wireprotocol.c
++++ b/ext/mysqlnd/mysqlnd_wireprotocol.c
+@@ -878,8 +878,18 @@ php_mysqlnd_ok_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 	BAIL_IF_NO_MORE_DATA;
+ 
+ 	/* There is a message */
++	if (packet->header.size > (size_t) (p - buf)) {
++		size_t available = packet->header.size - (size_t) (p - buf);
++		size_t length_bytes = *p < 252 ? 1 : (*p == 252 ? 3 : (*p == 253 ? 4 : 9));
++		if (length_bytes > available) {
++			goto premature_end;
++		}
++	}
+ 	if (packet->header.size > (size_t) (p - buf) && (i = php_mysqlnd_net_field_length(&p))) {
+-		packet->message_len = MIN(i, buf_len - (p - begin));
++		if (i > packet->header.size - (size_t) (p - buf)) {
++			goto premature_end;
++		}
++		packet->message_len = i;
+ 		packet->message = mnd_pestrndup((char *)p, packet->message_len, FALSE);
+ 	} else {
+ 		packet->message = NULL;
+
+# ---- sury 0414-Fix-GHSA-h35g-vwh6-m678-VC11-compatibility.patch
+diff --git a/ext/mysqlnd/mysqlnd_ps_codec.c b/ext/mysqlnd/mysqlnd_ps_codec.c
+index 24b391c..a9b9526 100644
+--- a/ext/mysqlnd/mysqlnd_ps_codec.c
++++ b/ext/mysqlnd/mysqlnd_ps_codec.c
+@@ -62,10 +62,12 @@ static inline void ps_fetch_over_read_error(zend_uchar ** row TSRMLS_DC)
+ static inline zend_bool ps_fetch_is_packet_over_read_with_variable_length(const unsigned int pack_len,
+ 		zend_uchar ** row, const zend_uchar *p, unsigned int length TSRMLS_DC)
+ {
++	size_t length_len;
++
+ 	if (pack_len == 0) {
+ 		return 0;
+ 	}
+-	size_t length_len = *row - p;
++	length_len = *row - p;
+ 	if (length_len > pack_len || length > pack_len - length_len) {
+ 		ps_fetch_over_read_error(row TSRMLS_CC);
+ 		return 1;
+@@ -103,13 +105,13 @@ ps_fetch_from_1_to_8_bytes(zval * zv, const MYSQLND_FIELD * const field, unsigne
+ 	char tmp[22];
+ 	size_t tmp_len = 0;
+ 	zend_bool is_bit = field->type == MYSQL_TYPE_BIT;
+-
+-	if (UNEXPECTED(ps_fetch_is_packet_over_read_with_static_length(pack_len, row, byte_count TSRMLS_CC))) {
+-		return;
+-	}
+-
+ 	DBG_ENTER("ps_fetch_from_1_to_8_bytes");
+ 	DBG_INF_FMT("zv=%p byte_count=%u", zv, byte_count);
++
++	if (UNEXPECTED(ps_fetch_is_packet_over_read_with_static_length(pack_len, row, byte_count TSRMLS_CC))) {
++		DBG_VOID_RETURN;
++	}
++
+ 	if (field->flags & UNSIGNED_FLAG) {
+ 		uint64_t uval = 0;
+ 
+@@ -277,6 +279,8 @@ ps_fetch_time(zval * zv, const MYSQLND_FIELD * const field, unsigned int pack_le
+ 	DBG_ENTER("ps_fetch_time");
+ 
+ 	if ((length = php_mysqlnd_net_field_length(row))) {
++		zend_uchar * to;
++
+ 		if (UNEXPECTED(ps_fetch_is_packet_over_read_with_variable_length(pack_len, row, p, length TSRMLS_CC))) {
+ 			return;
+ 		}
+@@ -284,7 +288,7 @@ ps_fetch_time(zval * zv, const MYSQLND_FIELD * const field, unsigned int pack_le
+ 			return;
+ 		}
+ 
+-		zend_uchar * to= *row;
++		to= *row;
+ 
+ 		t.time_type = MYSQLND_TIMESTAMP_TIME;
+ 		t.neg			= (zend_bool) to[0];
+@@ -328,6 +332,8 @@ ps_fetch_date(zval * zv, const MYSQLND_FIELD * const field, unsigned int pack_le
+ 	DBG_ENTER("ps_fetch_date");
+ 
+ 	if ((length = php_mysqlnd_net_field_length(row))) {
++		zend_uchar *to;
++
+ 		if (UNEXPECTED(ps_fetch_is_packet_over_read_with_variable_length(pack_len, row, p, length TSRMLS_CC))) {
+ 			return;
+ 		}
+@@ -335,7 +341,7 @@ ps_fetch_date(zval * zv, const MYSQLND_FIELD * const field, unsigned int pack_le
+ 			return;
+ 		}
+ 
+-		zend_uchar *to= *row;
++		to= *row;
+ 
+ 		t.time_type= MYSQLND_TIMESTAMP_DATE;
+ 		t.neg= 0;
+@@ -373,6 +379,8 @@ ps_fetch_datetime(zval * zv, const MYSQLND_FIELD * const field, unsigned int pac
+ 	DBG_ENTER("ps_fetch_datetime");
+ 
+ 	if ((length = php_mysqlnd_net_field_length(row))) {
++		zend_uchar * to;
++
+ 		if (UNEXPECTED(ps_fetch_is_packet_over_read_with_variable_length(pack_len, row, p, length TSRMLS_CC))) {
+ 			return;
+ 		}
+@@ -380,7 +388,7 @@ ps_fetch_datetime(zval * zv, const MYSQLND_FIELD * const field, unsigned int pac
+ 			return;
+ 		}
+ 
+-		zend_uchar * to = *row;
++		to = *row;
+ 
+ 		t.time_type = MYSQLND_TIMESTAMP_DATETIME;
+ 		t.neg	 = 0;
+@@ -424,10 +432,10 @@ ps_fetch_string(zval * zv, const MYSQLND_FIELD * const field, unsigned int pack_
+ 	*/
+ 	const zend_uchar *p = *row;
+ 	const unsigned long length = php_mysqlnd_net_field_length(row);
+-	if (UNEXPECTED(ps_fetch_is_packet_over_read_with_variable_length(pack_len, row, p, length TSRMLS_CC))) {
+-		return;
+-	}
+ 	DBG_ENTER("ps_fetch_string");
++	if (UNEXPECTED(ps_fetch_is_packet_over_read_with_variable_length(pack_len, row, p, length TSRMLS_CC))) {
++		DBG_VOID_RETURN;
++	}
+ 	DBG_INF_FMT("len = %lu", length);
+ 	DBG_INF("copying from the row buffer");
+ 	ZVAL_STRINGL(zv, (char *)*row, length, 1);
+
+# ---- sury 0415-Harden-mysqlnd-temporal-field-decoding-VC11-compatib.patch
+diff --git a/ext/mysqlnd/mysqlnd_wireprotocol.c b/ext/mysqlnd/mysqlnd_wireprotocol.c
+index 16202cf..da0a04c 100644
+--- a/ext/mysqlnd/mysqlnd_wireprotocol.c
++++ b/ext/mysqlnd/mysqlnd_wireprotocol.c
+@@ -1547,6 +1547,7 @@ php_mysqlnd_rowp_read_binary_protocol(MYSQLND_MEMORY_POOL_CHUNK * row_buffer, zv
+ 	zend_uchar * p = rbp;
+ 	zend_uchar * null_ptr, bit;
+ 	zval **current_field, **end_field, **start_field;
++	size_t null_bytes;
+ 
+ 	DBG_ENTER("php_mysqlnd_rowp_read_binary_protocol");
+ 
+@@ -1557,7 +1558,7 @@ php_mysqlnd_rowp_read_binary_protocol(MYSQLND_MEMORY_POOL_CHUNK * row_buffer, zv
+ 	end_field = (start_field = fields) + field_count;
+ 
+ 	/* The status byte and the complete null bitmap must fit the row. */
+-	size_t null_bytes = field_count / 8 + 1 + (field_count % 8 > 6);
++	null_bytes = field_count / 8 + 1 + (field_count % 8 > 6);
+ 	if (rbs == 0 || null_bytes > rbs - 1) {
+ 		php_error_docref(NULL TSRMLS_CC, E_WARNING, "Malformed server packet. Incomplete null bitmap");
+ 		DBG_RETURN(FAIL);
+
+# ---- sury 0416-Fix-MySQLnd-possible-buffer-over-read-in-auth_protoc.patch
+diff --git a/ext/mysqlnd/mysqlnd_wireprotocol.c b/ext/mysqlnd/mysqlnd_wireprotocol.c
+index da0a04c..c02a17c 100644
+--- a/ext/mysqlnd/mysqlnd_wireprotocol.c
++++ b/ext/mysqlnd/mysqlnd_wireprotocol.c
+@@ -431,9 +431,11 @@ php_mysqlnd_greet_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 	}
+ 
+ 	if (packet->server_capabilities & CLIENT_PLUGIN_AUTH) {
++		size_t remaining_size;
++
+ 		BAIL_IF_NO_MORE_DATA;
+ 		/* The server is 5.5.x and supports authentication plugins */
+-		size_t remaining_size = packet->header.size - (size_t)(p - buf);
++		remaining_size = packet->header.size - (size_t)(p - buf);
+ 		if (remaining_size == 0) {
+ 			/* Might be better to fail but this will fail anyway */
+ 			packet->auth_protocol = estrdup("");
+@@ -441,6 +443,7 @@ php_mysqlnd_greet_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 			/* Check if NUL present */
+ 			char *null_terminator = memchr(p, '\0', remaining_size);
+ 			size_t auth_protocol_len;
++			char *auth_protocol;
+ 			if (null_terminator) {
+ 				/* If present, do basically estrdup */
+ 				auth_protocol_len = null_terminator - (char *)p;
+@@ -448,7 +451,7 @@ php_mysqlnd_greet_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 				/* If not present, copy the rest of the buffer */
+ 				auth_protocol_len = remaining_size;
+ 			}
+-			char *auth_protocol = emalloc(auth_protocol_len + 1);
++			auth_protocol = emalloc(auth_protocol_len + 1);
+ 			memcpy(auth_protocol, p, auth_protocol_len);
+ 			auth_protocol[auth_protocol_len] = '\0';
+ 			packet->auth_protocol = auth_protocol;
+
+# ---- sury 0424-Fix-GHSA-r6x9-5r99-36j7-Various-packet-overreads-in-.patch
+diff --git a/ext/mysqlnd/mysqlnd_ps.c b/ext/mysqlnd/mysqlnd_ps.c
+index e3bfc7b..c41f2b7 100644
+--- a/ext/mysqlnd/mysqlnd_ps.c
++++ b/ext/mysqlnd/mysqlnd_ps.c
+@@ -356,7 +356,16 @@ mysqlnd_stmt_prepare_read_eof(MYSQLND_STMT * s TSRMLS_DC)
+ 		if (FAIL == (ret = PACKET_READ(fields_eof, stmt->conn))) {
+ 			if (stmt->result) {
+ 				stmt->result->m.free_result_contents(stmt->result TSRMLS_CC);
++				if (stmt->result->conn) {
++					stmt->result->conn->m->free_reference(stmt->result->conn TSRMLS_CC);
++					stmt->result->conn = NULL;
++				}
+ 				mnd_efree(stmt->result);
++				/* The memset() below resets the statement, so release what it still owns first. */
++				stmt->conn->m->free_reference(stmt->conn TSRMLS_CC);
++				if (stmt->execute_cmd_buffer.buffer) {
++					mnd_pefree(stmt->execute_cmd_buffer.buffer, stmt->persistent);
++				}
+ 				memset(stmt, 0, sizeof(MYSQLND_STMT_DATA));
+ 				stmt->state = MYSQLND_STMT_INITTED;
+ 			}
+diff --git a/ext/mysqlnd/mysqlnd_ps_codec.c b/ext/mysqlnd/mysqlnd_ps_codec.c
+index a9b9526..070ee26 100644
+--- a/ext/mysqlnd/mysqlnd_ps_codec.c
++++ b/ext/mysqlnd/mysqlnd_ps_codec.c
+@@ -68,7 +68,9 @@ static inline zend_bool ps_fetch_is_packet_over_read_with_variable_length(const
+ 		return 0;
+ 	}
+ 	length_len = *row - p;
+-	if (length_len > pack_len || length > pack_len - length_len) {
++	/* This assert should never fire, otherwise we invoked UB earlier */
++	ZEND_ASSERT(length_len <= pack_len);
++	if (length > pack_len - length_len) {
+ 		ps_fetch_over_read_error(row TSRMLS_CC);
+ 		return 1;
+ 	}
+@@ -278,7 +280,7 @@ ps_fetch_time(zval * zv, const MYSQLND_FIELD * const field, unsigned int pack_le
+ 	const zend_uchar *p = *row;
+ 	DBG_ENTER("ps_fetch_time");
+ 
+-	if ((length = php_mysqlnd_net_field_length(row))) {
++	if ((length = php_mysqlnd_net_field_length(row, pack_len))) {
+ 		zend_uchar * to;
+ 
+ 		if (UNEXPECTED(ps_fetch_is_packet_over_read_with_variable_length(pack_len, row, p, length TSRMLS_CC))) {
+@@ -331,7 +333,7 @@ ps_fetch_date(zval * zv, const MYSQLND_FIELD * const field, unsigned int pack_le
+ 	const zend_uchar *p = *row;
+ 	DBG_ENTER("ps_fetch_date");
+ 
+-	if ((length = php_mysqlnd_net_field_length(row))) {
++	if ((length = php_mysqlnd_net_field_length(row, pack_len))) {
+ 		zend_uchar *to;
+ 
+ 		if (UNEXPECTED(ps_fetch_is_packet_over_read_with_variable_length(pack_len, row, p, length TSRMLS_CC))) {
+@@ -378,7 +380,7 @@ ps_fetch_datetime(zval * zv, const MYSQLND_FIELD * const field, unsigned int pac
+ 	const zend_uchar *p = *row;
+ 	DBG_ENTER("ps_fetch_datetime");
+ 
+-	if ((length = php_mysqlnd_net_field_length(row))) {
++	if ((length = php_mysqlnd_net_field_length(row, pack_len))) {
+ 		zend_uchar * to;
+ 
+ 		if (UNEXPECTED(ps_fetch_is_packet_over_read_with_variable_length(pack_len, row, p, length TSRMLS_CC))) {
+@@ -431,7 +433,7 @@ ps_fetch_string(zval * zv, const MYSQLND_FIELD * const field, unsigned int pack_
+ 	  to write \0 to the row buffer
+ 	*/
+ 	const zend_uchar *p = *row;
+-	const unsigned long length = php_mysqlnd_net_field_length(row);
++	const unsigned long length = php_mysqlnd_net_field_length(row, pack_len);
+ 	DBG_ENTER("ps_fetch_string");
+ 	if (UNEXPECTED(ps_fetch_is_packet_over_read_with_variable_length(pack_len, row, p, length TSRMLS_CC))) {
+ 		DBG_VOID_RETURN;
+@@ -451,7 +453,7 @@ static void
+ ps_fetch_bit(zval * zv, const MYSQLND_FIELD * const field, unsigned int pack_len, zend_uchar ** row TSRMLS_DC)
+ {
+ 	const zend_uchar *p = *row;
+-	unsigned long length = php_mysqlnd_net_field_length(row);
++	unsigned long length = php_mysqlnd_net_field_length(row, pack_len);
+ 	if (UNEXPECTED(ps_fetch_is_packet_over_read_with_variable_length(pack_len, row, p, length TSRMLS_CC))) {
+ 		return;
+ 	}
+diff --git a/ext/mysqlnd/mysqlnd_wireprotocol.c b/ext/mysqlnd/mysqlnd_wireprotocol.c
+index c02a17c..788cb14 100644
+--- a/ext/mysqlnd/mysqlnd_wireprotocol.c
++++ b/ext/mysqlnd/mysqlnd_wireprotocol.c
+@@ -61,11 +61,18 @@
+ 	}
+ 
+ 
+-#define BAIL_IF_NO_MORE_DATA \
+-	if ((size_t)(p - begin) > packet->header.size) { \
++#define BAIL_PREMATURE_END do { \
+ 		php_error_docref(NULL TSRMLS_CC, E_WARNING, "Premature end of data (mysqlnd_wireprotocol.c:%u)", __LINE__); \
+ 		goto premature_end; \
+-	} \
++	} while (0)
++
++/* Bail out unless the packet still has the required number of bytes left to read. */
++#define BAIL_IF_NOT_ENOUGH_DATA_EX(min_required_bytes) \
++	if (UNEXPECTED((size_t)(p - begin) + (min_required_bytes) > packet->header.size)) { \
++		BAIL_PREMATURE_END; \
++	}
++
++#define BAIL_IF_NOT_ENOUGH_DATA BAIL_IF_NOT_ENOUGH_DATA_EX(1)
+ 
+ 
+ static const char *unknown_sqlstate= "HY000";
+@@ -129,10 +136,14 @@ static enum_mysqlnd_collected_stats packet_type_to_statistic_packet_count[PROT_L
+ /* {{{ php_mysqlnd_net_field_length
+    Get next field's length */
+ unsigned long
+-php_mysqlnd_net_field_length(zend_uchar **packet)
++php_mysqlnd_net_field_length(zend_uchar **packet, size_t remaining_size)
+ {
+ 	register zend_uchar *p= (zend_uchar *)*packet;
+ 
++	if (UNEXPECTED(remaining_size == 0)) {
++		return MYSQLND_INVALID_NET_FIELD_LENGTH;
++	}
++
+ 	if (*p < 251) {
+ 		(*packet)++;
+ 		return (unsigned long) *p;
+@@ -143,14 +154,23 @@ php_mysqlnd_net_field_length(zend_uchar **packet)
+ 			(*packet)++;
+ 			return MYSQLND_NULL_LENGTH;
+ 		case 252:
+-			(*packet) += 3;
+-			return (unsigned long) uint2korr(p+1);
++			if (EXPECTED(remaining_size >= 3)) {
++				(*packet) += 3;
++				return (unsigned long) uint2korr(p+1);
++			}
++			return MYSQLND_INVALID_NET_FIELD_LENGTH;
+ 		case 253:
+-			(*packet) += 4;
+-			return (unsigned long) uint3korr(p+1);
++			if (EXPECTED(remaining_size >= 4)) {
++				(*packet) += 4;
++				return (unsigned long) uint3korr(p+1);
++			}
++			return MYSQLND_INVALID_NET_FIELD_LENGTH;
+ 		default:
+-			(*packet) += 9;
+-			return (unsigned long) uint4korr(p+1);
++			if (EXPECTED(remaining_size >= 9)) {
++				(*packet) += 9;
++				return (unsigned long) uint4korr(p+1);
++			}
++			return MYSQLND_INVALID_NET_FIELD_LENGTH;
+ 	}
+ }
+ /* }}} */
+@@ -158,29 +178,53 @@ php_mysqlnd_net_field_length(zend_uchar **packet)
+ 
+ /* {{{ php_mysqlnd_net_field_length_ll
+    Get next field's length */
+-uint64_t
+-php_mysqlnd_net_field_length_ll(zend_uchar **packet)
++MYSQLND_OPTIONAL_UINT64_T
++php_mysqlnd_net_field_length_ll(zend_uchar **packet, size_t remaining_size)
+ {
+ 	register zend_uchar *p= (zend_uchar *)*packet;
++	MYSQLND_OPTIONAL_UINT64_T result;
++
++	result.has_value = FALSE;
++	result.value = 0;
++
++	if (UNEXPECTED(remaining_size == 0)) {
++		return result;
++	}
+ 
+ 	if (*p < 251) {
+ 		(*packet)++;
+-		return (uint64_t) *p;
++		result.value = (uint64_t) *p;
++		result.has_value = TRUE;
++		return result;
+ 	}
+ 
+ 	switch (*p) {
+ 		case 251:
+ 			(*packet)++;
+-			return (uint64_t) MYSQLND_NULL_LENGTH;
++			result.value = (uint64_t) MYSQLND_NULL_LENGTH;
++			result.has_value = TRUE;
++			return result;
+ 		case 252:
+-			(*packet) += 3;
+-			return (uint64_t) uint2korr(p + 1);
++			if (EXPECTED(remaining_size >= 3)) {
++				(*packet) += 3;
++				result.value = (uint64_t) uint2korr(p + 1);
++				result.has_value = TRUE;
++			}
++			return result;
+ 		case 253:
+-			(*packet) += 4;
+-			return (uint64_t) uint3korr(p + 1);
++			if (EXPECTED(remaining_size >= 4)) {
++				(*packet) += 4;
++				result.value = (uint64_t) uint3korr(p + 1);
++				result.has_value = TRUE;
++			}
++			return result;
+ 		default:
+-			(*packet) += 9;
+-			return (uint64_t) uint8korr(p + 1);
++			if (EXPECTED(remaining_size >= 9)) {
++				(*packet) += 9;
++				result.value = (uint64_t) uint8korr(p + 1);
++				result.has_value = TRUE;
++			}
++			return result;
+ 	}
+ }
+ /* }}} */
+@@ -326,27 +370,20 @@ php_mysqlnd_greet_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 	zend_uchar *p = buf;
+ 	zend_uchar *begin = buf;
+ 	zend_uchar *pad_start = NULL;
++	const char *version_nul_byte;
+ 	MYSQLND_PACKET_GREET *packet= (MYSQLND_PACKET_GREET *) _packet;
+ 
+ 	DBG_ENTER("php_mysqlnd_greet_read");
+ 
+ 	PACKET_READ_HEADER_AND_BODY(packet, conn, buf, sizeof(buf), "greeting", PROT_GREET_PACKET);
+-	BAIL_IF_NO_MORE_DATA;
++	BAIL_IF_NOT_ENOUGH_DATA;
+ 
+ 	packet->auth_plugin_data = packet->intern_auth_plugin_data;
+ 	packet->auth_plugin_data_len = sizeof(packet->intern_auth_plugin_data);
+ 
+-	if (packet->header.size < sizeof(buf)) {
+-		/*
+-		  Null-terminate the string, so strdup can work even if the packets have a string at the end,
+-		  which is not ASCIIZ
+-		*/
+-		buf[packet->header.size] = '\0'; 
+-	}
+-
+ 	packet->protocol_version = uint1korr(p);
+ 	p++;
+-	BAIL_IF_NO_MORE_DATA;
++	BAIL_IF_NOT_ENOUGH_DATA;
+ 
+ 	if (ERROR_MARKER == packet->protocol_version) {
+ 		php_mysqlnd_read_error_from_line(p, packet->header.size - 1,
+@@ -364,38 +401,37 @@ php_mysqlnd_greet_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 		DBG_RETURN(PASS);
+ 	}
+ 
+-	packet->server_version = estrdup((char *)p);
+-	p+= strlen(packet->server_version) + 1; /* eat the '\0' */
+-	BAIL_IF_NO_MORE_DATA;
++	/* This server version string MUST be NUL terminated, search for a NUL byte in the remaining space. */
++	version_nul_byte = memchr(p, '\0', packet->header.size - (p - begin));
++	if (!version_nul_byte) {
++		BAIL_PREMATURE_END;
++	}
++	packet->server_version = estrndup((char *) p, version_nul_byte - (const char *) p);
++	p = (zend_uchar *) version_nul_byte + 1; /* eat the '\0' */
++
++	BAIL_IF_NOT_ENOUGH_DATA_EX(4 + SCRAMBLE_LENGTH_323 + 1 + 2 + 1 + 2 + 13);
+ 
+ 	packet->thread_id = uint4korr(p);
+ 	p+=4;
+-	BAIL_IF_NO_MORE_DATA;
+ 
+ 	memcpy(packet->auth_plugin_data, p, SCRAMBLE_LENGTH_323);
+ 	p+= SCRAMBLE_LENGTH_323;
+-	BAIL_IF_NO_MORE_DATA;
+ 
+ 	/* pad1 */
+ 	p++;
+-	BAIL_IF_NO_MORE_DATA;
+ 
+ 	packet->server_capabilities = uint2korr(p);
+ 	p+= 2;
+-	BAIL_IF_NO_MORE_DATA;
+ 
+ 	packet->charset_no = uint1korr(p);
+ 	p++;
+-	BAIL_IF_NO_MORE_DATA;
+ 
+ 	packet->server_status = uint2korr(p);
+ 	p+= 2;
+-	BAIL_IF_NO_MORE_DATA;
+ 
+ 	/* pad2 */
+ 	pad_start = p;
+ 	p+= 13;
+-	BAIL_IF_NO_MORE_DATA;
+ 
+ 	if ((size_t) (p - buf) < packet->header.size) {
+ 		/* auth_plugin_data is split into two parts */
+@@ -416,8 +452,13 @@ php_mysqlnd_greet_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 		/* And a length of the server scramble in one byte */
+ 		packet->auth_plugin_data_len = uint1korr(pad_start + 2);
+ 		if (packet->auth_plugin_data_len > SCRAMBLE_LENGTH) {
++			zend_uchar * new_auth_plugin_data;
++
++			/* the rest of the scramble has to be in the packet */
++			BAIL_IF_NOT_ENOUGH_DATA_EX(packet->auth_plugin_data_len - SCRAMBLE_LENGTH);
++
+ 			/* more data*/
+-			zend_uchar * new_auth_plugin_data = emalloc(packet->auth_plugin_data_len);
++			new_auth_plugin_data = emalloc(packet->auth_plugin_data_len);
+ 			if (!new_auth_plugin_data) {
+ 				goto premature_end;
+ 			}
+@@ -433,11 +474,14 @@ php_mysqlnd_greet_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 	if (packet->server_capabilities & CLIENT_PLUGIN_AUTH) {
+ 		size_t remaining_size;
+ 
+-		BAIL_IF_NO_MORE_DATA;
++		/* This is actually checked above and it needs to pass to set extended server capabilities
++		 * so it should never bail. */
++		BAIL_IF_NOT_ENOUGH_DATA;
+ 		/* The server is 5.5.x and supports authentication plugins */
+ 		remaining_size = packet->header.size - (size_t)(p - buf);
+ 		if (remaining_size == 0) {
+-			/* Might be better to fail but this will fail anyway */
++			/* This should never happen as the size should be at least 1 but it is kept just in
++			 * case something above changes. */
+ 			packet->auth_protocol = estrdup("");
+ 		} else {
+ 			/* Check if NUL present */
+@@ -472,9 +516,8 @@ php_mysqlnd_greet_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 
+ 	DBG_RETURN(PASS);
+ premature_end:
+-	DBG_ERR_FMT("GREET packet %d bytes shorter than expected", p - begin - packet->header.size);
+-	php_error_docref(NULL TSRMLS_CC, E_WARNING, "GREET packet "MYSQLND_SZ_T_SPEC" bytes shorter than expected",
+-					 p - begin - packet->header.size);
++	DBG_ERR_FMT("GREET packet shorter than expected");
++	php_error_docref(NULL TSRMLS_CC, E_WARNING, "GREET packet shorter than expected");
+ 	DBG_RETURN(FAIL);
+ }
+ /* }}} */
+@@ -681,7 +724,7 @@ php_mysqlnd_auth_response_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_D
+ 	/* leave space for terminating safety \0 */
+ 	buf_len--;
+ 	PACKET_READ_HEADER_AND_BODY(packet, conn, buf, buf_len, "OK", PROT_OK_PACKET);
+-	BAIL_IF_NO_MORE_DATA;
++	BAIL_IF_NOT_ENOUGH_DATA;
+ 
+ 	/*
+ 	  zero-terminate the buffer for safety. We are sure there is place for the \0
+@@ -692,7 +735,7 @@ php_mysqlnd_auth_response_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_D
+ 	/* Should be always 0x0 or ERROR_MARKER for error */
+ 	packet->response_code = uint1korr(p);
+ 	p++;
+-	BAIL_IF_NO_MORE_DATA;
++	BAIL_IF_NOT_ENOUGH_DATA;
+ 
+ 	if (ERROR_MARKER == packet->response_code) {
+ 		php_mysqlnd_read_error_from_line(p, packet->header.size - 1,
+@@ -704,9 +747,14 @@ php_mysqlnd_auth_response_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_D
+ 	if (0xFE == packet->response_code) {
+ 		/* Authentication Switch Response */
+ 		if (packet->header.size > (size_t) (p - buf)) {
+-			packet->new_auth_protocol = mnd_pestrdup((char *)p, FALSE);
+-			packet->new_auth_protocol_len = strlen(packet->new_auth_protocol);
+-			p+= packet->new_auth_protocol_len + 1; /* +1 for the \0 */
++			/* The plugin name MUST be NUL terminated, search for a NUL byte in the remaining space. */
++			const char *auth_protocol_nul_byte = memchr(p, '\0', packet->header.size - (p - buf));
++			if (!auth_protocol_nul_byte) {
++				BAIL_PREMATURE_END;
++			}
++			packet->new_auth_protocol_len = auth_protocol_nul_byte - (const char *) p;
++			packet->new_auth_protocol = mnd_pestrndup((char *) p, packet->new_auth_protocol_len, FALSE);
++			p = (zend_uchar *) auth_protocol_nul_byte + 1; /* eat the '\0' */
+ 
+ 			packet->new_auth_protocol_data_len = packet->header.size - (size_t) (p - buf);
+ 			if (packet->new_auth_protocol_data_len) {
+@@ -717,26 +765,36 @@ php_mysqlnd_auth_response_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_D
+ 			DBG_INF_FMT("Server salt : [%d][%.*s]", packet->new_auth_protocol_data_len, packet->new_auth_protocol_data_len, packet->new_auth_protocol_data);
+ 		}
+ 	} else {
+-		/* Everything was fine! */
+-		packet->affected_rows  = php_mysqlnd_net_field_length_ll(&p);
+-		BAIL_IF_NO_MORE_DATA;
++		MYSQLND_OPTIONAL_UINT64_T len_ll;
+ 
+-		packet->last_insert_id = php_mysqlnd_net_field_length_ll(&p);
+-		BAIL_IF_NO_MORE_DATA;
++		/* Everything was fine! */
++		len_ll = php_mysqlnd_net_field_length_ll(&p, packet->header.size - (p - begin));
++		if (UNEXPECTED(!len_ll.has_value)) {
++			BAIL_PREMATURE_END;
++		}
++		packet->affected_rows = len_ll.value;
++
++		len_ll = php_mysqlnd_net_field_length_ll(&p, packet->header.size - (p - begin));
++		if (UNEXPECTED(!len_ll.has_value)) {
++			BAIL_PREMATURE_END;
++		}
++		packet->last_insert_id = len_ll.value;
++
++		BAIL_IF_NOT_ENOUGH_DATA_EX(4);
+ 
+ 		packet->server_status = uint2korr(p);
+ 		p+= 2;
+-		BAIL_IF_NO_MORE_DATA;
+ 
+ 		packet->warning_count = uint2korr(p);
+ 		p+= 2;
+-		BAIL_IF_NO_MORE_DATA;
+ 
+ 		/* There is a message */
+-		if (packet->header.size > (size_t) (p - buf) && (i = php_mysqlnd_net_field_length(&p))) {
+-			/* p can get past packet size when getting field length so it needs to be checked first
+-			 * and after that it can be checked that the i is not greater than the packet size */
+-			if ((p - buf) > packet->header.size || packet->header.size - (p - buf) < i) {
++		if (packet->header.size > (size_t) (p - buf) && (i = php_mysqlnd_net_field_length(&p, packet->header.size - (p - begin)))) {
++			/* In older versions of mysqlnd we had to perform an extra check because reading the field length
++			 * could overread the OK packet. Now reading the length won't go out of bounds and we only have
++			 * to check whether the message length is in bounds. */
++			ZEND_ASSERT((size_t) (p - buf) <= packet->header.size);
++			if (packet->header.size - (p - buf) < i) {
+ 				DBG_ERR_FMT("OK packet message length is past the packet size");
+ 				php_error_docref(NULL TSRMLS_CC, E_WARNING, "OK packet message length is past the packet size");
+ 				DBG_RETURN(FAIL);
+@@ -755,9 +813,8 @@ php_mysqlnd_auth_response_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_D
+ 
+ 	DBG_RETURN(PASS);
+ premature_end:
+-	DBG_ERR_FMT("OK packet %d bytes shorter than expected", p - begin - packet->header.size);
+-	php_error_docref(NULL TSRMLS_CC, E_WARNING, "AUTH_RESPONSE packet "MYSQLND_SZ_T_SPEC" bytes shorter than expected",
+-					 p - begin - packet->header.size);
++	DBG_ERR_FMT("OK packet shorter than expected");
++	php_error_docref(NULL TSRMLS_CC, E_WARNING, "AUTH_RESPONSE packet shorter than expected");
+ 	DBG_RETURN(FAIL);
+ }
+ /* }}} */
+@@ -845,17 +902,18 @@ php_mysqlnd_ok_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 	zend_uchar *p = buf;
+ 	zend_uchar *begin = buf;
+ 	unsigned long i;
++	MYSQLND_OPTIONAL_UINT64_T len_ll;
+ 	register MYSQLND_PACKET_OK *packet= (MYSQLND_PACKET_OK *) _packet;
+ 
+ 	DBG_ENTER("php_mysqlnd_ok_read");
+ 
+ 	PACKET_READ_HEADER_AND_BODY(packet, conn, buf, buf_len, "OK", PROT_OK_PACKET);
+-	BAIL_IF_NO_MORE_DATA;
++	BAIL_IF_NOT_ENOUGH_DATA;
+ 
+ 	/* Should be always 0x0 or ERROR_MARKER for error */
+ 	packet->field_count = uint1korr(p);
+ 	p++;
+-	BAIL_IF_NO_MORE_DATA;
++	BAIL_IF_NOT_ENOUGH_DATA;
+ 
+ 	if (ERROR_MARKER == packet->field_count) {
+ 		php_mysqlnd_read_error_from_line(p, packet->header.size - 1,
+@@ -866,19 +924,25 @@ php_mysqlnd_ok_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 		DBG_RETURN(PASS);
+ 	}
+ 	/* Everything was fine! */
+-	packet->affected_rows  = php_mysqlnd_net_field_length_ll(&p);
+-	BAIL_IF_NO_MORE_DATA;
++	len_ll = php_mysqlnd_net_field_length_ll(&p, packet->header.size - (p - begin));
++	if (UNEXPECTED(!len_ll.has_value)) {
++		BAIL_PREMATURE_END;
++	}
++	packet->affected_rows = len_ll.value;
+ 
+-	packet->last_insert_id = php_mysqlnd_net_field_length_ll(&p);
+-	BAIL_IF_NO_MORE_DATA;
++	len_ll = php_mysqlnd_net_field_length_ll(&p, packet->header.size - (p - begin));
++	if (UNEXPECTED(!len_ll.has_value)) {
++		BAIL_PREMATURE_END;
++	}
++	packet->last_insert_id = len_ll.value;
++
++	BAIL_IF_NOT_ENOUGH_DATA_EX(4);
+ 
+ 	packet->server_status = uint2korr(p);
+ 	p+= 2;
+-	BAIL_IF_NO_MORE_DATA;
+ 
+ 	packet->warning_count = uint2korr(p);
+ 	p+= 2;
+-	BAIL_IF_NO_MORE_DATA;
+ 
+ 	/* There is a message */
+ 	if (packet->header.size > (size_t) (p - buf)) {
+@@ -888,7 +952,10 @@ php_mysqlnd_ok_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 			goto premature_end;
+ 		}
+ 	}
+-	if (packet->header.size > (size_t) (p - buf) && (i = php_mysqlnd_net_field_length(&p))) {
++	if (packet->header.size > (size_t) (p - buf) && (i = php_mysqlnd_net_field_length(&p, packet->header.size - (p - begin)))) {
++		if (UNEXPECTED(i == MYSQLND_INVALID_NET_FIELD_LENGTH)) {
++			BAIL_PREMATURE_END;
++		}
+ 		if (i > packet->header.size - (size_t) (p - buf)) {
+ 			goto premature_end;
+ 		}
+@@ -903,13 +970,10 @@ php_mysqlnd_ok_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 				packet->affected_rows, packet->last_insert_id, packet->server_status,
+ 				packet->warning_count);
+ 
+-	BAIL_IF_NO_MORE_DATA;
+-
+ 	DBG_RETURN(PASS);
+ premature_end:
+-	DBG_ERR_FMT("OK packet %d bytes shorter than expected", p - begin - packet->header.size);
+-	php_error_docref(NULL TSRMLS_CC, E_WARNING, "OK packet "MYSQLND_SZ_T_SPEC" bytes shorter than expected",
+-					 p - begin - packet->header.size);
++	DBG_ERR_FMT("OK packet shorter than expected");
++	php_error_docref(NULL TSRMLS_CC, E_WARNING, "OK packet shorter than expected");
+ 	DBG_RETURN(FAIL);
+ }
+ /* }}} */
+@@ -950,12 +1014,12 @@ php_mysqlnd_eof_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 	DBG_ENTER("php_mysqlnd_eof_read");
+ 
+ 	PACKET_READ_HEADER_AND_BODY(packet, conn, buf, buf_len, "EOF", PROT_EOF_PACKET);
+-	BAIL_IF_NO_MORE_DATA;
++	BAIL_IF_NOT_ENOUGH_DATA;
+ 
+ 	/* Should be always EODATA_MARKER */
+ 	packet->field_count = uint1korr(p);
+ 	p++;
+-	BAIL_IF_NO_MORE_DATA;
++	BAIL_IF_NOT_ENOUGH_DATA;
+ 
+ 	if (ERROR_MARKER == packet->field_count) {
+ 		php_mysqlnd_read_error_from_line(p, packet->header.size - 1,
+@@ -971,28 +1035,25 @@ php_mysqlnd_eof_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 		according to the Docs@Forge!!!
+ 	*/
+ 	if (packet->header.size > 1) {
++		BAIL_IF_NOT_ENOUGH_DATA_EX(4);
++
+ 		packet->warning_count = uint2korr(p);
+ 		p+= 2;
+-		BAIL_IF_NO_MORE_DATA;
+ 
+ 		packet->server_status = uint2korr(p);
+ 		p+= 2;
+-		BAIL_IF_NO_MORE_DATA;
+ 	} else {
+ 		packet->warning_count = 0;
+ 		packet->server_status = 0;
+ 	}
+ 
+-	BAIL_IF_NO_MORE_DATA;
+-
+ 	DBG_INF_FMT("EOF packet: fields=%u status=%u warnings=%u",
+ 				packet->field_count, packet->server_status, packet->warning_count);
+ 
+ 	DBG_RETURN(PASS);
+ premature_end:
+-	DBG_ERR_FMT("EOF packet %d bytes shorter than expected", p - begin - packet->header.size);
+-	php_error_docref(NULL TSRMLS_CC, E_WARNING, "EOF packet "MYSQLND_SZ_T_SPEC" bytes shorter than expected",
+-					 p - begin - packet->header.size);
++	DBG_ERR_FMT("EOF packet shorter than expected");
++	php_error_docref(NULL TSRMLS_CC, E_WARNING, "EOF packet shorter than expected");
+ 	DBG_RETURN(FAIL);
+ }
+ /* }}} */
+@@ -1096,12 +1157,14 @@ php_mysqlnd_rset_header_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 	zend_uchar *p = buf;
+ 	zend_uchar *begin = buf;
+ 	size_t len;
++	unsigned long field_count;
++	MYSQLND_OPTIONAL_UINT64_T len_ll;
+ 	MYSQLND_PACKET_RSET_HEADER *packet= (MYSQLND_PACKET_RSET_HEADER *) _packet;
+ 
+ 	DBG_ENTER("php_mysqlnd_rset_header_read");
+ 
+ 	PACKET_READ_HEADER_AND_BODY(packet, conn, buf, buf_len, "resultset header", PROT_RSET_HEADER_PACKET);
+-	BAIL_IF_NO_MORE_DATA;
++	BAIL_IF_NOT_ENOUGH_DATA;
+ 
+ 	/*
+ 	  Don't increment. First byte is ERROR_MARKER on error, but otherwise is starting byte
+@@ -1110,7 +1173,7 @@ php_mysqlnd_rset_header_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 	if (ERROR_MARKER == *p) {
+ 		/* Error */
+ 		p++;
+-		BAIL_IF_NO_MORE_DATA;
++		BAIL_IF_NOT_ENOUGH_DATA;
+ 		php_mysqlnd_read_error_from_line(p, packet->header.size - 1,
+ 										 packet->error_info.error, sizeof(packet->error_info.error),
+ 										 &packet->error_info.error_no, packet->error_info.sqlstate
+@@ -1119,8 +1182,11 @@ php_mysqlnd_rset_header_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 		DBG_RETURN(PASS);
+ 	}
+ 
+-	packet->field_count = php_mysqlnd_net_field_length(&p);
+-	BAIL_IF_NO_MORE_DATA;
++	field_count = php_mysqlnd_net_field_length(&p, packet->header.size - (p - begin));
++	if (UNEXPECTED(field_count == MYSQLND_INVALID_NET_FIELD_LENGTH)) {
++		BAIL_PREMATURE_END;
++	}
++	packet->field_count = field_count;
+ 
+ 	switch (packet->field_count) {
+ 		case MYSQLND_NULL_LENGTH:
+@@ -1128,7 +1194,7 @@ php_mysqlnd_rset_header_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 			/*
+ 			  First byte in the packet is the field count.
+ 			  Thus, the name is size - 1. And we add 1 for a trailing \0.
+-			  Because we have BAIL_IF_NO_MORE_DATA before the switch, we are guaranteed
++			  Because we have BAIL_IF_NOT_ENOUGH_DATA before the switch, we are guaranteed
+ 			  that packet->header.size is > 0. Which means that len can't underflow, that
+ 			  would lead to 0 byte allocation but 2^32 or 2^64 bytes copied.
+ 			*/
+@@ -1145,24 +1211,34 @@ php_mysqlnd_rset_header_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 			break;
+ 		case 0x00:
+ 			DBG_INF("UPSERT");
+-			packet->affected_rows = php_mysqlnd_net_field_length_ll(&p);
+-			BAIL_IF_NO_MORE_DATA;
+ 
+-			packet->last_insert_id = php_mysqlnd_net_field_length_ll(&p);
+-			BAIL_IF_NO_MORE_DATA;
++			len_ll = php_mysqlnd_net_field_length_ll(&p, packet->header.size - (p - begin));
++			if (UNEXPECTED(!len_ll.has_value)) {
++				BAIL_PREMATURE_END;
++			}
++			packet->affected_rows = len_ll.value;
++
++			len_ll = php_mysqlnd_net_field_length_ll(&p, packet->header.size - (p - begin));
++			if (UNEXPECTED(!len_ll.has_value)) {
++				BAIL_PREMATURE_END;
++			}
++			packet->last_insert_id = len_ll.value;
++
++			BAIL_IF_NOT_ENOUGH_DATA_EX(4);
+ 
+ 			packet->server_status = uint2korr(p);
+ 			p+=2;
+-			BAIL_IF_NO_MORE_DATA;
+ 
+ 			packet->warning_count = uint2korr(p);
+ 			p+=2;
+-			BAIL_IF_NO_MORE_DATA;
++
++			len = php_mysqlnd_net_field_length(&p, packet->header.size - (p - begin));
++
+ 			/* Check for additional textual data */
+-			if (packet->header.size  > (size_t) (p - buf) && (len = php_mysqlnd_net_field_length(&p))) {
+-				/* p can get past packet size when getting field length so it needs to be checked first
+-				 * and after that it can be checked that the len is not greater than the packet size */
+-				if ((p - buf) > packet->header.size || packet->header.size - (p - buf) < len) {
++			if (len && len != MYSQLND_INVALID_NET_FIELD_LENGTH) {
++				/* This checks both whether reading the len was successful
++				 * and that the len is not greater than the packet size */
++				if (packet->header.size - (p - buf) < len) {
+ 					size_t local_file_name_over_read = ((p - buf) - packet->header.size) + len;
+ 					DBG_ERR_FMT("RSET_HEADER packet additional data length is past %zu bytes the packet size",
+ 						local_file_name_over_read);
+@@ -1190,13 +1266,11 @@ php_mysqlnd_rset_header_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 			/* Result set */
+ 			break;
+ 	}
+-	BAIL_IF_NO_MORE_DATA;
+ 
+ 	DBG_RETURN(ret);
+ premature_end:
+-	DBG_ERR_FMT("RSET_HEADER packet %d bytes shorter than expected", p - begin - packet->header.size);
+-	php_error_docref(NULL TSRMLS_CC, E_WARNING, "RSET_HEADER packet "MYSQLND_SZ_T_SPEC" bytes shorter than expected",
+-					 p - begin - packet->header.size);
++	DBG_ERR_FMT("RSET_HEADER packet shorter than expected");
++	php_error_docref(NULL TSRMLS_CC, E_WARNING, "RSET_HEADER packet shorter than expected");
+ 	DBG_RETURN(FAIL);
+ }
+ /* }}} */
+@@ -1259,11 +1333,11 @@ php_mysqlnd_rset_field_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 		DBG_RETURN(PASS);
+ 	}
+ 
+-	BAIL_IF_NO_MORE_DATA;
++	BAIL_IF_NOT_ENOUGH_DATA;
+ 	if (ERROR_MARKER == *p) {
+ 		/* Error */
+ 		p++;
+-		BAIL_IF_NO_MORE_DATA;
++		BAIL_IF_NOT_ENOUGH_DATA;
+ 		php_mysqlnd_read_error_from_line(p, packet->header.size - 1,
+ 										 packet->error_info.error, sizeof(packet->error_info.error),
+ 										 &packet->error_info.error_no, packet->error_info.sqlstate
+@@ -1280,8 +1354,10 @@ php_mysqlnd_rset_field_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 	meta = packet->metadata;
+ 
+ 	for (i = 0; i < field_count; i += 2) {
+-		len = php_mysqlnd_net_field_length(&p);
+-		BAIL_IF_NO_MORE_DATA;
++		len = php_mysqlnd_net_field_length(&p, packet->header.size - (size_t)(p - begin));
++		if (len == MYSQLND_INVALID_NET_FIELD_LENGTH || len > packet->header.size - (size_t)(p - begin)) {
++			goto faulty_or_fake;
++		}
+ 		switch ((len)) {
+ 			case 0:
+ 				*(const char **)(((char*)meta) + rset_field_offsets[i]) = mysqlnd_empty_string;
+@@ -1296,40 +1372,36 @@ php_mysqlnd_rset_field_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 				total_len += len + 1;
+ 				break;
+ 		}
+-		BAIL_IF_NO_MORE_DATA;
+ 	}
+ 
++	BAIL_IF_NOT_ENOUGH_DATA;
+ 	/* 1 byte length */
+ 	if (12 != *p) {
+ 		DBG_ERR_FMT("Protocol error. Server sent false length. Expected 12 got %d", (int) *p);
+ 		php_error_docref(NULL TSRMLS_CC, E_WARNING, "Protocol error. Server sent false length. Expected 12");
+ 	}
++
++	/* the length byte and the 12 fixed bytes that follow */
++	BAIL_IF_NOT_ENOUGH_DATA_EX(1 + 2 + 4 + 1 + 2 + 1 + 2);
+ 	p++;
+-	BAIL_IF_NO_MORE_DATA;
+ 
+ 	meta->charsetnr = uint2korr(p);
+ 	p += 2;
+-	BAIL_IF_NO_MORE_DATA;
+ 
+ 	meta->length = uint4korr(p);
+ 	p += 4;
+-	BAIL_IF_NO_MORE_DATA;
+ 
+ 	meta->type = uint1korr(p);
+ 	p += 1;
+-	BAIL_IF_NO_MORE_DATA;
+ 
+ 	meta->flags = uint2korr(p);
+ 	p += 2;
+-	BAIL_IF_NO_MORE_DATA;
+ 
+ 	meta->decimals = uint1korr(p);
+ 	p += 1;
+-	BAIL_IF_NO_MORE_DATA;
+ 
+ 	/* 2 byte filler */
+ 	p +=2;
+-	BAIL_IF_NO_MORE_DATA;
+ 
+ 	/* Should we set NUM_FLAG (libmysql does it) ? */
+ 	if (
+@@ -1348,10 +1420,10 @@ php_mysqlnd_rset_field_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 	  but its length must not point past the end of the packet.
+ 	*/
+ 	if (packet->header.size > (size_t) (p - buf) &&
+-		(len = php_mysqlnd_net_field_length(&p)) &&
++		(len = php_mysqlnd_net_field_length(&p, packet->header.size - (p - begin))) &&
+ 		len != MYSQLND_NULL_LENGTH)
+ 	{
+-		BAIL_IF_NO_MORE_DATA;
++		/* also catches MYSQLND_INVALID_NET_FIELD_LENGTH */
+ 		if ((size_t) (p - buf) > packet->header.size || packet->header.size - (p - buf) < len) {
+ 			DBG_ERR_FMT("Protocol error. Field default value length is past the packet size");
+ 			php_error_docref(NULL TSRMLS_CC, E_WARNING,
+@@ -1433,9 +1505,8 @@ faulty_or_fake:
+ 					 " The server is faulty");
+ 	DBG_RETURN(FAIL);
+ premature_end:
+-	DBG_ERR_FMT("RSET field packet %d bytes shorter than expected", p - begin - packet->header.size);
+-	php_error_docref(NULL TSRMLS_CC, E_WARNING, "Result set field packet "MYSQLND_SZ_T_SPEC" bytes "
+-			 		"shorter than expected", p - begin - packet->header.size);
++	DBG_ERR_FMT("RSET field packet shorter than expected");
++	php_error_docref(NULL TSRMLS_CC, E_WARNING, "Result set field packet shorter than expected");
+ 	DBG_RETURN(FAIL);
+ }
+ /* }}} */
+@@ -1693,9 +1764,9 @@ php_mysqlnd_rowp_read_text_protocol_aux(MYSQLND_MEMORY_POOL_CHUNK * row_buffer,
+ 		/* Don't reverse the order. It is significant!*/
+ 		zend_uchar *this_field_len_pos = p;
+ 		/* php_mysqlnd_net_field_length() call should be after *this_field_len_pos = p; */
+-		const unsigned long len = php_mysqlnd_net_field_length(&p);
++		const unsigned long len = php_mysqlnd_net_field_length(&p, packet_end - p);
+ 
+-		if (len != MYSQLND_NULL_LENGTH && (p > packet_end || len > (size_t) (packet_end - p))) {
++		if (len != MYSQLND_NULL_LENGTH && len > (size_t) (packet_end - p)) {
+ 			php_error_docref(NULL TSRMLS_CC, E_WARNING, "Malformed server packet. Field length pointing after end of packet");
+ 			for (; current_field < end_field; current_field++) {
+ 				ZVAL_NULL(*current_field);
+@@ -1935,7 +2006,8 @@ php_mysqlnd_rowp_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 	} else if (EODATA_MARKER == *p && data_size < 8) { /* EOF */
+ 		packet->eof = TRUE;
+ 		p++;
+-		if (data_size > 1) {
++		/* the marker is followed by 2 bytes of warnings and 2 bytes of status */
++		if (data_size >= 5) {
+ 			packet->warning_count = uint2korr(p);
+ 			p += 2;
+ 			packet->server_status = uint2korr(p);
+@@ -2064,12 +2136,12 @@ php_mysqlnd_prepare_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 	DBG_ENTER("php_mysqlnd_prepare_read");
+ 
+ 	PACKET_READ_HEADER_AND_BODY(packet, conn, buf, buf_len, "prepare", PROT_PREPARE_RESP_PACKET);
+-	BAIL_IF_NO_MORE_DATA;
++	BAIL_IF_NOT_ENOUGH_DATA;
+ 
+ 	data_size = packet->header.size;
+ 	packet->error_code = uint1korr(p);
+ 	p++;
+-	BAIL_IF_NO_MORE_DATA;
++	BAIL_IF_NOT_ENOUGH_DATA;
+ 
+ 	if (ERROR_MARKER == packet->error_code) {
+ 		php_mysqlnd_read_error_from_line(p, data_size - 1,
+@@ -2089,23 +2161,23 @@ php_mysqlnd_prepare_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 		DBG_RETURN(FAIL);
+ 	}
+ 
++	BAIL_IF_NOT_ENOUGH_DATA_EX(8);
++
+ 	packet->stmt_id = uint4korr(p);
+ 	p += 4;
+-	BAIL_IF_NO_MORE_DATA;
+ 
+ 	/* Number of columns in result set */
+ 	packet->field_count = uint2korr(p);
+ 	p += 2;
+-	BAIL_IF_NO_MORE_DATA;
+ 
+ 	packet->param_count = uint2korr(p);
+ 	p += 2;
+-	BAIL_IF_NO_MORE_DATA;
+ 
+ 	if (data_size > 9) {
++		BAIL_IF_NOT_ENOUGH_DATA_EX(3);
++
+ 		/* 0x0 filler sent by the server for 5.0+ clients */
+ 		p++;
+-		BAIL_IF_NO_MORE_DATA;
+ 
+ 		packet->warning_count = uint2korr(p);
+ 	}
+@@ -2113,13 +2185,10 @@ php_mysqlnd_prepare_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 	DBG_INF_FMT("Prepare packet read: stmt_id=%u fields=%u params=%u",
+ 				packet->stmt_id, packet->field_count, packet->param_count);
+ 
+-	BAIL_IF_NO_MORE_DATA;
+-
+ 	DBG_RETURN(PASS);
+ premature_end:
+-	DBG_ERR_FMT("PREPARE packet %d bytes shorter than expected", p - begin - packet->header.size);
+-	php_error_docref(NULL TSRMLS_CC, E_WARNING, "PREPARE packet "MYSQLND_SZ_T_SPEC" bytes shorter than expected",
+-					 p - begin - packet->header.size);
++	DBG_ERR_FMT("PREPARE packet shorter than expected");
++	php_error_docref(NULL TSRMLS_CC, E_WARNING, "PREPARE packet shorter than expected");
+ 	DBG_RETURN(FAIL);
+ }
+ /* }}} */
+@@ -2151,7 +2220,7 @@ php_mysqlnd_chg_user_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 	DBG_ENTER("php_mysqlnd_chg_user_read");
+ 
+ 	PACKET_READ_HEADER_AND_BODY(packet, conn, buf, buf_len, "change user response", PROT_CHG_USER_RESP_PACKET);
+-	BAIL_IF_NO_MORE_DATA;
++	BAIL_IF_NOT_ENOUGH_DATA;
+ 
+ 	/*
+ 	  Don't increment. First byte is ERROR_MARKER on error, but otherwise is starting byte
+@@ -2176,11 +2245,16 @@ php_mysqlnd_chg_user_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 										 packet->error_info.sqlstate
+ 										 TSRMLS_CC);
+ 	}
+-	BAIL_IF_NO_MORE_DATA;
++	BAIL_IF_NOT_ENOUGH_DATA;
+ 	if (packet->response_code == 0xFE && packet->header.size > (size_t) (p - buf)) {
+-		packet->new_auth_protocol = mnd_pestrdup((char *)p, FALSE);
+-		packet->new_auth_protocol_len = strlen(packet->new_auth_protocol);
+-		p+= packet->new_auth_protocol_len + 1; /* +1 for the \0 */
++		/* The plugin name MUST be NUL terminated, search for a NUL byte in the remaining space. */
++		const char *auth_protocol_nul_byte = memchr(p, '\0', packet->header.size - (p - buf));
++		if (!auth_protocol_nul_byte) {
++			BAIL_PREMATURE_END;
++		}
++		packet->new_auth_protocol_len = auth_protocol_nul_byte - (const char *) p;
++		packet->new_auth_protocol = mnd_pestrndup((char *) p, packet->new_auth_protocol_len, FALSE);
++		p = (zend_uchar *) auth_protocol_nul_byte + 1; /* eat the '\0' */
+ 		packet->new_auth_protocol_data_len = packet->header.size - (size_t) (p - buf);
+ 		if (packet->new_auth_protocol_data_len) {
+ 			packet->new_auth_protocol_data = mnd_emalloc(packet->new_auth_protocol_data_len);
+@@ -2192,9 +2266,8 @@ php_mysqlnd_chg_user_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 
+ 	DBG_RETURN(PASS);
+ premature_end:
+-	DBG_ERR_FMT("CHANGE_USER packet %d bytes shorter than expected", p - begin - packet->header.size);
+-	php_error_docref(NULL TSRMLS_CC, E_WARNING, "CHANGE_USER packet "MYSQLND_SZ_T_SPEC" bytes shorter than expected",
+-						 p - begin - packet->header.size);
++	DBG_ERR_FMT("CHANGE_USER packet shorter than expected");
++	php_error_docref(NULL TSRMLS_CC, E_WARNING, "CHANGE_USER packet shorter than expected");
+ 	DBG_RETURN(FAIL);
+ }
+ /* }}} */
+@@ -2269,10 +2342,10 @@ php_mysqlnd_sha256_pk_request_response_read(void * _packet, MYSQLND_CONN_DATA *
+ 
+ 	/* leave space for terminating safety \0 */
+ 	PACKET_READ_HEADER_AND_BODY(packet, conn, buf, sizeof(buf), "SHA256_PK_REQUEST_RESPONSE", PROT_SHA256_PK_REQUEST_RESPONSE_PACKET);
+-	BAIL_IF_NO_MORE_DATA;
++	BAIL_IF_NOT_ENOUGH_DATA;
+ 
+ 	p++;
+-	BAIL_IF_NO_MORE_DATA;
++	BAIL_IF_NOT_ENOUGH_DATA;
+ 
+ 	packet->public_key_len = packet->header.size - (p - buf);
+ 	packet->public_key = mnd_emalloc(packet->public_key_len + 1);
+@@ -2282,9 +2355,8 @@ php_mysqlnd_sha256_pk_request_response_read(void * _packet, MYSQLND_CONN_DATA *
+ 	DBG_RETURN(PASS);
+ 
+ premature_end:
+-	DBG_ERR_FMT("OK packet %d bytes shorter than expected", p - begin - packet->header.size);
+-	php_error_docref(NULL TSRMLS_CC, E_WARNING, "SHA256_PK_REQUEST_RESPONSE packet "MYSQLND_SZ_T_SPEC" bytes shorter than expected",
+-					 p - begin - packet->header.size);
++	DBG_ERR_FMT("OK packet shorter than expected");
++	php_error_docref(NULL TSRMLS_CC, E_WARNING, "SHA256_PK_REQUEST_RESPONSE packet shorter than expected");
+ 	DBG_RETURN(FAIL);
+ }
+ /* }}} */
+diff --git a/ext/mysqlnd/mysqlnd_wireprotocol.h b/ext/mysqlnd/mysqlnd_wireprotocol.h
+index 88812de..6810517 100644
+--- a/ext/mysqlnd/mysqlnd_wireprotocol.h
++++ b/ext/mysqlnd/mysqlnd_wireprotocol.h
+@@ -300,7 +300,18 @@ typedef struct  st_mysqlnd_packet_sha256_pk_request_response {
+ 
+ PHPAPI void php_mysqlnd_scramble(zend_uchar * const buffer, const zend_uchar * const scramble, const zend_uchar * const pass, size_t pass_len);
+ 
+-unsigned long	php_mysqlnd_net_field_length(zend_uchar **packet);
++/* The following structure implements an optional value,
++ * which forces the caller to check if the value was correctly read, for safety reasons. */
++typedef struct st_mysqlnd_optional_uint64_t {
++	uint64_t value;
++	zend_bool has_value;
++} MYSQLND_OPTIONAL_UINT64_T;
++
++/* must not be equal to MYSQLND_NULL_LENGTH, but larger than 2**24 */
++#define MYSQLND_INVALID_NET_FIELD_LENGTH ((unsigned long) -2)
++
++/* Returns MYSQLND_INVALID_NET_FIELD_LENGTH on error */
++unsigned long	php_mysqlnd_net_field_length(zend_uchar **packet, size_t remaining_size);
+ zend_uchar *	php_mysqlnd_net_store_length(zend_uchar *packet, uint64_t length);
+ size_t			php_mysqlnd_net_store_length_size(uint64_t length);
+ 
+
+# ---- sury 0429-Fix-GHSA-r6x9-5r99-36j7-for-7.2-and-older-also-free-.patch
+diff --git a/ext/mysqlnd/mysqlnd_ps.c b/ext/mysqlnd/mysqlnd_ps.c
+index c41f2b7..55d72db 100644
+--- a/ext/mysqlnd/mysqlnd_ps.c
++++ b/ext/mysqlnd/mysqlnd_ps.c
+@@ -366,6 +366,11 @@ mysqlnd_stmt_prepare_read_eof(MYSQLND_STMT * s TSRMLS_DC)
+ 				if (stmt->execute_cmd_buffer.buffer) {
+ 					mnd_pefree(stmt->execute_cmd_buffer.buffer, stmt->persistent);
+ 				}
++				if (stmt->error_info->error_list) {
++					zend_llist_clean(stmt->error_info->error_list);
++					mnd_pefree(stmt->error_info->error_list, s->persistent);
++					stmt->error_info->error_list = NULL;
++				}
+ 				memset(stmt, 0, sizeof(MYSQLND_STMT_DATA));
+ 				stmt->state = MYSQLND_STMT_INITTED;
+ 			}
+
+# ---- sury 0448-Fix-GHSA-588p-2r25-9crr-Heap-over-reads-in-mysqlnd-p.patch
+diff --git a/ext/mysqlnd/mysqlnd_alloc.c b/ext/mysqlnd/mysqlnd_alloc.c
+index 396add5..4c7deb4 100644
+--- a/ext/mysqlnd/mysqlnd_alloc.c
++++ b/ext/mysqlnd/mysqlnd_alloc.c
+@@ -562,8 +562,10 @@ char * _mysqlnd_pestrndup(const char * const ptr, size_t length, zend_bool persi
+ 		size_t l = length;
+ 		char * p = (char *) ptr;
+ 		char * dest = (char *) FAKE_PTR(ret);
+-		while (*p && l--) {
++		/* Check the length first: ptr[length] can be past the end of the source */
++		while (l && *p) {
+ 			*dest++ = *p++;
++			l--;
+ 		}
+ 		*dest = '\0';
+ 	}
+diff --git a/ext/mysqlnd/mysqlnd_wireprotocol.c b/ext/mysqlnd/mysqlnd_wireprotocol.c
+index 788cb14..0c31a45 100644
+--- a/ext/mysqlnd/mysqlnd_wireprotocol.c
++++ b/ext/mysqlnd/mysqlnd_wireprotocol.c
+@@ -435,6 +435,7 @@ php_mysqlnd_greet_read(void * _packet, MYSQLND_CONN_DATA * conn TSRMLS_DC)
+ 
+ 	if ((size_t) (p - buf) < packet->header.size) {
+ 		/* auth_plugin_data is split into two parts */
++		BAIL_IF_NOT_ENOUGH_DATA_EX(SCRAMBLE_LENGTH - SCRAMBLE_LENGTH_323);
+ 		memcpy(packet->auth_plugin_data + SCRAMBLE_LENGTH_323, p, SCRAMBLE_LENGTH - SCRAMBLE_LENGTH_323);
+ 		p+= SCRAMBLE_LENGTH - SCRAMBLE_LENGTH_323;
+ 		p++; /* 0x0 at the end of the scramble and thus last byte in the packet in 5.1 and previous */
