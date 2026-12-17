@@ -3,7 +3,7 @@ FROM php:8.5-apache-trixie
 # Fail the build if the official base image is older than the latest release
 # of PHP 8.5 when this tag was added: 8.5.13 (2026-11-19, TG-5253). Raise this
 # floor together with php8.4-apache whenever a security release comes out.
-RUN php -r 'exit(version_compare(PHP_VERSION, "8.5.13", "<") ? 1 : 0);'
+RUN php -r 'exit(version_compare(PHP_VERSION, "8.5.14", "<") ? 1 : 0);'
 
 # Upgrade Apache to the newest packaged build available for Debian 13 (trixie),
 # pulling apache2 from trixie-proposed-updates when it carries a higher version
