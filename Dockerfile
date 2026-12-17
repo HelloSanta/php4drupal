@@ -21,7 +21,10 @@ RUN set -eux; \
 # 2026-11-19 PHP security release (TG-4913): the fixes Ondrej Sury backported to php8.1
 # (8.1.34-14+debsuryorg13.1+php+1) for the timezone cache use-after-free (CVE-2026-129496), session, phar, SOAP
 # and stream wrapper issues. See the header of the patch file for the list.
-COPY patches/php-8.1-CVE-2026-109618-109619.patch patches/php-8.1-security-20261119.patch /usr/src/
+# 2026-12-17 PHP security release (TG-5377): the fixes Sury backported to php8.1 8.1.34-20+debsuryorg13.1+1
+# (CVE-2026-151113 / CVE-2026-150630 mod_php memory corruption, CVE-2024-8928, mysqlnd, OPcache, SOAP,
+# session, shell escaping, DateTimeZone, JIT). See the header of php-8.1-security-20261217.patch.
+COPY patches/php-8.1-CVE-2026-109618-109619.patch patches/php-8.1-security-20261119.patch patches/php-8.1-security-20261217.patch /usr/src/
 RUN set -eux; \
 	savedAptMark="$(apt-mark showmanual)"; \
 	apt-get update; \
@@ -36,6 +39,7 @@ RUN set -eux; \
 	cd /usr/src/php; \
 	patch -p1 --forward --no-backup-if-mismatch < /usr/src/php-8.1-CVE-2026-109618-109619.patch; \
 	patch -p1 --forward --no-backup-if-mismatch < /usr/src/php-8.1-security-20261119.patch; \
+	patch -p1 --forward --no-backup-if-mismatch < /usr/src/php-8.1-security-20261217.patch; \
 	opts="$(php-config --configure-options | sed -e 's/ --with-pear//' -e 's/ build_alias=[^ ]*//')"; \
 	eval "./configure $opts"; \
 	make -j "$(nproc)"; \
@@ -45,7 +49,7 @@ RUN set -eux; \
 	make clean; \
 	rm -f .docker-extracted; \
 	cd /usr/src; \
-	rm -f php.tar.xz php.tar.xz.asc php-8.1-CVE-2026-109618-109619.patch php-8.1-security-20261119.patch; \
+	rm -f php.tar.xz php.tar.xz.asc php-8.1-CVE-2026-109618-109619.patch php-8.1-security-20261119.patch php-8.1-security-20261217.patch; \
 	tar -cJf php.tar.xz php; \
 	docker-php-source delete; \
 	apt-mark auto '.*' > /dev/null; \
